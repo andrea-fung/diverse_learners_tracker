@@ -1,0 +1,36 @@
+# Lateness rules. Edit these, not code (docs/adr/0006).
+# Loaded and validated by invoice_tracking.settings.LatenessRules.
+
+# Currency of every amount (ISO 4217 code). TutorBird's exports and Zapier Tables carry
+# no currency, so this one value is applied to all invoices and payments.
+currency: CAD
+
+invoices:
+  # An invoice is overdue once today is at least this many days after its
+  # scheduled send date and no matching "invoice sent" email exists.
+  # 7 = a one-week grace period (decided Dec 2026): due on the 1st, overdue from the 8th.
+  reminder_delay_days: 7
+  # An invoice email sent up to this many days BEFORE a due date counts for that date
+  # (not the previous one). Keep it shorter than the shortest schedule (under 7 for weekly).
+  early_days: 2
+  # Which month an invoice due on a date bills for, so an attachment named
+  # "Invoice to <student>_October 2026.pdf" can be matched to a due date.
+  #   previous: due Nov 1 -> the October invoice (fits the sample emails: October
+  #             invoices went out in early November)
+  #   same:     due Nov 1 -> the November invoice
+  billing_month: previous
+  # Send another reminder for the same missed invoice after this many days.
+  # null = remind once only.
+  re_remind_after_days: null
+
+staff_payments:
+  # monthly (1st to last day of the month) |
+  # semi-monthly (1st-15th, then 16th to last day of the month)
+  pay_period: monthly
+  # Staff must be paid (a matching "paid" calendar note) within this many days
+  # after the pay period ends.
+  due_days_after_period_end: 7
+
+reconciliation:
+  # How far back reconcile looks.
+  lookback_days: 120

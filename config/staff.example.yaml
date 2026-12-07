@@ -1,0 +1,15 @@
+# Staff roster. FICTIONAL EXAMPLE.
+# Copy to config/staff.yaml (gitignored) and fill in real staff.
+# TutorBird has no staff export or Zapier trigger, so this file is the roster.
+# aliases: every way the manager might write this person's name in a calendar note.
+
+staff:
+  - staff_id: "staff-001"
+    name: "Andrea Fong"
+    aliases: ["AF", "Andy"]
+  - staff_id: "staff-002"
+    name: "Robert Fong"
+    aliases: ["Wob", "Robbie"]
+  - staff_id: "staff-003"
+    name: "Brian Fong"
+    aliases: ["BF", "Brain"]

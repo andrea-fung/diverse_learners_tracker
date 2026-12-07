@@ -1,0 +1,36 @@
+[
+  {
+    "invoice_id": "TB-I-5001",
+    "family_id": "fam-example",
+    "student_id": null,
+    "invoice_number": "INV-1001",
+    "issued_on": "2026-10-15",
+    "due_on": "2026-10-29",
+    "amount_cents": 24000,
+    "currency": "USD",
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-I-5001"}
+  },
+  {
+    "invoice_id": "TB-I-5002",
+    "family_id": "fam-sample",
+    "student_id": null,
+    "invoice_number": "INV-1002",
+    "issued_on": "2026-10-30",
+    "due_on": null,
+    "amount_cents": 6000,
+    "currency": "USD",
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-I-5002"}
+  },
+  {
+    "invoice_id": "TB-I-5003",
+    "family_id": "fam-placeholder",
+    "student_id": "TB-S-0003",
+    "invoice_number": "INV-1003",
+    "issued_on": "2026-11-06",
+    "due_on": "2026-11-20",
+    "amount_cents": 12000,
+    "currency": "USD",
+    "void": true,
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-I-5003"}
+  }
+]

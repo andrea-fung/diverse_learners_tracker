@@ -1,0 +1,48 @@
+[
+  {
+    "id": "rec_fake_0001",
+    "data": {
+      "ID": "inv_fake0001",
+      "Invoice number": "1001",
+      "Status": "Open",
+      "Family ID": "fff_fake0001",
+      "Family name": "Example Family",
+      "Start date": "2026-10-01",
+      "End date": "2026-10-31",
+      "Create date": "2026-10-15",
+      "Due date": "2026-10-22",
+      "Reminder date": null,
+      "Amount due": 280.0,
+      "New charges": 280.0,
+      "Balance forward": 0.0,
+      "Payments included": 0.0,
+      "Taxes in new charges": 0.0,
+      "Emailed": true,
+      "Paid": false,
+      "Void": false
+    }
+  },
+  {
+    "id": "rec_fake_0002",
+    "data": {
+      "ID": "inv_fake0002",
+      "Invoice number": "1002",
+      "Status": "Paid",
+      "Family ID": "fff_fake0002",
+      "Family name": "Sample Family",
+      "Start date": "2026-10-01",
+      "End date": "2026-10-31",
+      "Create date": "2026-10-18",
+      "Due date": null,
+      "Reminder date": null,
+      "Amount due": 0.0,
+      "New charges": 95.5,
+      "Balance forward": 0.0,
+      "Payments included": 95.5,
+      "Taxes in new charges": 0.0,
+      "Emailed": false,
+      "Paid": true,
+      "Void": false
+    }
+  }
+]

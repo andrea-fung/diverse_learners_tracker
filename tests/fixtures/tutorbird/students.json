@@ -1,0 +1,46 @@
+[
+  {
+    "student_id": "TB-S-0001",
+    "display_name": "Alex Example",
+    "family_id": "fam-example",
+    "family_name": "Example Family",
+    "family_email": "parent.example@family.example.test",
+    "active": true,
+    "started_on": "2025-09-01",
+    "inactive_on": null,
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-S-0001"}
+  },
+  {
+    "student_id": "TB-S-0004",
+    "display_name": "Jamie Example",
+    "family_id": "fam-example",
+    "family_name": "Example Family",
+    "family_email": "parent.example@family.example.test",
+    "active": true,
+    "started_on": "2026-09-01",
+    "inactive_on": null,
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-S-0004"}
+  },
+  {
+    "student_id": "TB-S-0002",
+    "display_name": "Jordan Sample",
+    "family_id": "fam-sample",
+    "family_name": "Sample Family",
+    "family_email": "sample.household@family.example.test",
+    "active": true,
+    "started_on": null,
+    "inactive_on": null,
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-S-0002"}
+  },
+  {
+    "student_id": "TB-S-0003",
+    "display_name": "Riley Placeholder",
+    "family_id": "fam-placeholder",
+    "family_name": "Placeholder Family",
+    "family_email": null,
+    "active": false,
+    "started_on": "2025-01-15",
+    "inactive_on": "2026-11-01",
+    "source": {"source": "tutorbird_zapier_tables", "source_id": "TB-S-0003"}
+  }
+]

@@ -1,0 +1,36 @@
+# Install with: make precommit-install
+# ruff and mypy run from the project venv (language: system) so their versions
+# always match pyproject.toml and mypy sees the installed dependencies.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      # TutorBird CSV fixtures keep TutorBird's exact bytes (trailing spaces, CRLF).
+      - id: trailing-whitespace
+        exclude: ^tests/fixtures/tutorbird/csv/
+      - id: end-of-file-fixer
+        exclude: ^tests/fixtures/tutorbird/csv/
+      - id: check-yaml
+      - id: check-toml
+      - id: check-added-large-files
+      - id: detect-private-key
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --fix
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: ruff format
+        language: system
+        types: [python]
+      - id: mypy
+        name: mypy
+        entry: mypy
+        language: system
+        types: [python]
+        pass_filenames: false

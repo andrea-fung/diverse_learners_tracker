@@ -1,0 +1,30 @@
+# Per-student invoice schedules. FICTIONAL EXAMPLE.
+# Copy to config/invoice_schedules.yaml (gitignored) and use real student IDs.
+# student_id is the TutorBird student ID (as relayed by the Zapier students Table).
+#
+# Cadences:
+#   monthly        day: 1-28           -> sent on that day each month
+#   (semi-monthly is disabled for now)
+#   weekly         weekday: mon..sun   -> sent every week on that day
+#   every_n_weeks  n: 2+, anchor: date -> sent every n weeks starting at anchor
+
+# Example:
+# - student_id: "TB-S-0003"
+#   cadence: every_n_weeks
+#   n: 2
+#   anchor: 2026-11-06
+
+# Used for any student without an entry below.
+defaults:
+  cadence: monthly
+  day: 1
+
+students:
+  - student_id: "TB-S-0001"
+    cadence: monthly
+    day: 15
+  # SEMI-MONTHLY (disabled Dec 2026, not needed for now). Uncomment to restore.
+  # - student_id: "sss_5sssAT"
+  #   cadence: semi-monthly
+  #   days: [1, 16]
+

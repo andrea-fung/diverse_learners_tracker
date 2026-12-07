@@ -1,0 +1,36 @@
+[
+  {
+    "id": "rec_fake_s001",
+    "data": {
+      "TutorBird Student ID": "sss_fake0001",
+      "TutorBird Family ID": "fff_fake0001",
+      "First Name": "Alex",
+      "Last Name": "Example",
+      "Parent": "Pat Example",
+      "Parent Contact 1 First Name": "Pat",
+      "Parent Contact 1 Last Name": "Example",
+      "Parent Contact 1 Email": "parent@example.test",
+      "Email": "",
+      "Status": "Active",
+      "Date Started": "",
+      "Inactive Date": ""
+    }
+  },
+  {
+    "id": "rec_fake_s002",
+    "data": {
+      "TutorBird Student ID": "sss_fake0002",
+      "TutorBird Family ID": "fff_fake0001",
+      "First Name": "Jamie",
+      "Last Name": "Example",
+      "Parent": "Pat Example",
+      "Parent Contact 1 First Name": "Pat",
+      "Parent Contact 1 Last Name": "Example",
+      "Parent Contact 1 Email": null,
+      "Email": "555-0100",
+      "Status": "Inactive",
+      "Date Started": "2025-09-01T00:00:00Z",
+      "Inactive Date": "2026-10-20T00:00:00Z"
+    }
+  }
+]

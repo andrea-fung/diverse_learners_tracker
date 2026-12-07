@@ -1,0 +1,177 @@
+{
+  "msg-fake-001": {
+    "is_invoice_email": true,
+    "sent_on": "2026-10-15",
+    "invoice_attachments": 2,
+    "students": [
+      {
+        "student_id": "TB-S-0001",
+        "billing_month": "2026-09-01"
+      },
+      {
+        "student_id": "TB-S-0004",
+        "billing_month": "2026-09-01"
+      }
+    ],
+    "family": {
+      "family_id": "fam-example",
+      "invoice_attachments": 2,
+      "unnamed_invoice_count": 0,
+      "billing_months": [
+        "2026-09-01"
+      ],
+      "needs_review": false,
+      "unnamed_by_month": []
+    },
+    "note": "siblings: one attachment per child, both named, so no family counting is needed"
+  },
+  "msg-fake-002": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-02",
+    "invoice_attachments": 1,
+    "students": [],
+    "family": {
+      "family_id": "fam-sample",
+      "invoice_attachments": 1,
+      "unnamed_invoice_count": 1,
+      "billing_months": [],
+      "needs_review": false,
+      "unnamed_by_month": []
+    },
+    "note": "the PDF names no student, so it counts for the family; the .docx is not an invoice"
+  },
+  "msg-fake-003": {
+    "is_invoice_email": false,
+    "sent_on": "2026-11-03",
+    "invoice_attachments": 0,
+    "students": [],
+    "family": null
+  },
+  "msg-fake-004": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-07",
+    "invoice_attachments": 0,
+    "students": [],
+    "family": {
+      "family_id": "fam-example",
+      "invoice_attachments": 0,
+      "unnamed_invoice_count": 0,
+      "billing_months": [
+        "2026-11-01"
+      ],
+      "needs_review": true,
+      "unnamed_by_month": []
+    },
+    "note": "invoice email with no invoice attachment (forgot to attach?) goes to review"
+  },
+  "msg-fake-005": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-08",
+    "invoice_attachments": 2,
+    "students": [
+      {
+        "student_id": "TB-S-0002",
+        "billing_month": "2026-09-01"
+      },
+      {
+        "student_id": "TB-S-0002",
+        "billing_month": "2026-10-01"
+      }
+    ],
+    "family": {
+      "family_id": "fam-sample",
+      "invoice_attachments": 2,
+      "unnamed_invoice_count": 0,
+      "billing_months": [
+        "2026-09-01",
+        "2026-10-01"
+      ],
+      "needs_review": false,
+      "unnamed_by_month": []
+    },
+    "note": "two months in one email; 'Invoice <name>_' without 'to'; second file has no year (inferred 2026)"
+  },
+  "msg-fake-006": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-03",
+    "invoice_attachments": 1,
+    "students": [],
+    "family": {
+      "family_id": "fam-example",
+      "invoice_attachments": 1,
+      "unnamed_invoice_count": 1,
+      "billing_months": [
+        "2026-10-01"
+      ],
+      "needs_review": false,
+      "unnamed_by_month": [
+        [
+          "2026-10-01",
+          1
+        ]
+      ]
+    },
+    "note": "the attachment names someone who is not a student, so it falls back to family counting, but its filename still says October, so it counts for October"
+  },
+  "msg-fake-007": {
+    "is_invoice_email": false,
+    "sent_on": "2026-11-04",
+    "invoice_attachments": 0,
+    "students": [],
+    "family": null,
+    "note": "a reply with no invoice attachment is skipped, not sent to review"
+  },
+  "msg-fake-008": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-05",
+    "invoice_attachments": 1,
+    "students": [
+      {
+        "student_id": "TB-S-0004",
+        "billing_month": "2026-10-01"
+      }
+    ],
+    "family": {
+      "family_id": "fam-example",
+      "invoice_attachments": 1,
+      "unnamed_invoice_count": 0,
+      "billing_months": [
+        "2026-10-01"
+      ],
+      "needs_review": false,
+      "unnamed_by_month": []
+    },
+    "note": "the subject never says 'invoice'; the invoice attachment is enough"
+  },
+  "msg-fake-009": {
+    "is_invoice_email": true,
+    "sent_on": "2026-11-10",
+    "invoice_attachments": 3,
+    "students": [
+      {
+        "student_id": "TB-S-0001",
+        "billing_month": "2026-09-01"
+      },
+      {
+        "student_id": "TB-S-0004",
+        "billing_month": "2026-09-01"
+      },
+      {
+        "student_id": "TB-S-0001",
+        "billing_month": "2026-10-01"
+      }
+    ],
+    "family": {
+      "family_id": "fam-example",
+      "invoice_attachments": 3,
+      "unnamed_invoice_count": 0,
+      "billing_months": [
+        "2026-09-01",
+        "2026-10-01"
+      ],
+      "needs_review": false,
+      "unnamed_by_month": []
+    },
+    "note": "2 active siblings x 2 months = 4 invoices expected; Jamie's October invoice is missing"
+  }
+}

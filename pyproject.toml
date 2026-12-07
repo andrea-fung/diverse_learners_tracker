@@ -1,0 +1,114 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "invoice-tracking"
+version = "0.1.0"
+description = "Invoice and staff-payment tracker for a TutorBird-based tutoring business."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "PyYAML>=6.0",
+    "SQLAlchemy>=2.0.30",
+    "typer>=0.12",
+    "structlog>=24.1",
+    "rapidfuzz>=3.9",
+]
+
+[project.optional-dependencies]
+# Gmail API (separate read and send OAuth tokens, see docs/adr/0010).
+gmail = [
+    "google-api-python-client>=2.130",
+    "google-auth-oauthlib>=1.2",
+]
+# macOS Calendar via EventKit (see docs/adr/0009). macOS only.
+calendar = [
+    "pyobjc-framework-EventKit>=10.3; sys_platform == 'darwin'",
+]
+dashboard = [
+    "streamlit>=1.37",
+]
+dev = [
+    "pytest>=8.2",
+    "pytest-cov>=5.0",
+    "mypy>=1.10",
+    "ruff>=0.5",
+    "pre-commit>=3.7",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+invoice-tracking = "invoice_tracking.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/invoice_tracking"]
+
+# --------------------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",   # pycodestyle / pyflakes
+    "I",             # isort
+    "UP",            # pyupgrade
+    "B",             # bugbear
+    "SIM",           # simplify
+    "C4",            # comprehensions
+    "N",             # naming
+    "S",             # bandit (security)
+    "PT",            # pytest style
+    "RUF",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]  # asserts are the point of tests
+
+[tool.ruff.format]
+quote-style = "double"
+
+# --------------------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+packages = ["invoice_tracking", "tests"]
+
+[[tool.mypy.overrides]]
+# Third-party SDKs without type information. Only connectors import them.
+module = [
+    "EventKit",
+    "EventKit.*",
+    "Foundation",
+    "Foundation.*",
+    "googleapiclient.*",
+    "google_auth_oauthlib.*",
+    "google.oauth2.*",
+]
+ignore_missing_imports = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# --------------------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers --strict-config"
+xfail_strict = true
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["invoice_tracking"]
+branch = true

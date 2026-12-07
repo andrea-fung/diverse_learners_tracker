@@ -1,0 +1,762 @@
+"""Streamlit tracker dashboard. Run with ``invoice-tracking dashboard`` (or ``make dashboard``).
+
+Local only (http://localhost:8501). Reads the store through ``view_model``. Its only
+write is a review decision. Every 60 s it checks ``last_sync_at`` and reruns the page
+when new data has arrived.
+
+It shows the data saved by the last ``sync`` / ``reconcile``. Only when there is no
+database yet does it show fictional placeholder data, with a banner.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import asdict
+from datetime import date
+from html import escape
+from typing import Any
+
+import streamlit as st
+
+from invoice_tracking.dashboard.view_model import (
+    STATUS_LABELS,
+    DashboardData,
+    EmailPreview,
+    ReviewRow,
+    load_dashboard_data,
+    placeholder_data,
+)
+from invoice_tracking.domain.households import normalize_email
+from invoice_tracking.ports.clock import SystemClock
+from invoice_tracking.services.reconciliation import ReconciliationService
+from invoice_tracking.services.review import (
+    LinkedStudent,
+    reject_not_invoice,
+    resolve_guessed_months,
+    resolve_no_attachment,
+    resolve_other_family_student,
+    resolve_several_families,
+    resolve_unknown_recipient,
+    resolve_which_student,
+)
+from invoice_tracking.settings import get_settings, load_config, load_rules
+from invoice_tracking.storage.db import (
+    SCHEMA_VERSION,
+    current_schema_version,
+    init_db,
+    make_engine,
+)
+from invoice_tracking.storage.sqlite_repository import SqliteRepository
+
+REFRESH_SECONDS = 60
+
+
+def _repository() -> SqliteRepository:
+    return SqliteRepository(make_engine(get_settings().db_path))
+
+
+def _load() -> DashboardData:
+    engine = make_engine(get_settings().db_path)
+    version = current_schema_version(engine)
+    if version is None:  # no database yet
+        return placeholder_data(date.today())
+    if version < SCHEMA_VERSION:  # an older database: add the new tables (safe to repeat)
+        init_db(engine)
+    rules = load_rules(get_settings().config_dir / "rules.yaml")
+    return load_dashboard_data(SqliteRepository(engine), billing_month=rules.invoices.billing_month)
+
+
+def _rows(items: Any) -> list[dict[str, Any]]:
+    rows = []
+    for item in items:
+        row = asdict(item)
+        if "status" in row:
+            row["status"] = STATUS_LABELS[row["status"]]
+        rows.append(row)
+    return rows
+
+
+#: Styles for the review cards. Neutral, semi-transparent colours so they read well in
+#: both the light and dark themes.
+_CARD_CSS = """
+<style>
+.it-email { border: 1px solid rgba(128,128,128,.28); border-radius: 10px;
+  padding: .75rem 1rem; margin-bottom: .6rem; background: rgba(128,128,128,.06); }
+.it-row { display: flex; gap: .75rem; line-height: 1.55; }
+.it-label { flex: 0 0 4.2rem; font-size: .78rem; text-transform: uppercase;
+  letter-spacing: .06em; opacity: .6; padding-top: .12rem; }
+.it-subject { font-weight: 600; }
+.it-chips { margin-top: .5rem; display: flex; flex-wrap: wrap; gap: .4rem; }
+.it-chip { font-size: .82rem; padding: .15rem .55rem; border-radius: 999px;
+  border: 1px solid rgba(128,128,128,.3); background: rgba(128,128,128,.10); }
+.it-muted { opacity: .6; font-size: .88rem; }
+.it-issue { font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
+  font-size: 1.02rem; margin-bottom: .35rem; }
+.it-help { opacity: .75; font-size: .9rem; margin-bottom: .8rem; }
+.it-suggest { font-size: .95rem; margin-bottom: .6rem; }
+</style>
+"""
+
+#: The look: a small palette used sparingly on lots of white space. Colours are
+#: semi-transparent where they fill, so the page reads well in light and dark mode.
+PALETTE = {
+    "violet": "#6D5DF6",
+    "coral": "#FF7A6B",
+    "teal": "#2EC4B6",
+    "amber": "#F5B83D",
+    "sky": "#4EA8DE",
+}
+
+#: Each kind of review item has its own accent: a stripe on the card and its title.
+_KIND_ACCENT = {
+    "Recipient not on file": ("recipient", PALETTE["coral"]),
+    "Sent to several families": ("several", PALETTE["coral"]),
+    "Which student?": ("student", PALETTE["violet"]),
+    "Student from another family": ("otherfamily", PALETTE["sky"]),
+    "No invoice attached": ("noattach", PALETTE["amber"]),
+    "Months guessed from send date": ("months", PALETTE["teal"]),
+    "Staff payment": ("staff", PALETTE["sky"]),
+}
+
+#: Summary tiles: (key, label, accent).
+_TILES = (
+    ("overdue", "Invoices overdue", PALETTE["coral"]),
+    ("staff", "Staff payments overdue", PALETTE["amber"]),
+    ("review", "Awaiting review", PALETTE["violet"]),
+)
+
+
+def _theme_css() -> str:
+    """Page-wide styling: a faint two-colour wash, the gradient title, accent-topped
+    tiles, colour-striped review cards, and softer tabs, tables and chips."""
+    p = PALETTE
+    kinds = "".join(
+        f'[class*="st-key-rv-{slug}-"] {{ border-left: 5px solid {colour} !important; }}'
+        for slug, colour in _KIND_ACCENT.values()
+    )
+    tiles = "".join(
+        f".st-key-tile-{key} {{ border-top: 4px solid {colour} !important; }}"
+        for key, _, colour in _TILES
+    )
+    return f"""
+<style>
+.stApp {{
+  background-image:
+    radial-gradient(circle at 0% 0%, {p["violet"]}1f 0, transparent 38%),
+    radial-gradient(circle at 100% 0%, {p["coral"]}1a 0, transparent 34%),
+    radial-gradient(circle at 100% 100%, {p["teal"]}14 0, transparent 30%);
+  background-attachment: fixed;
+}}
+.it-title {{ font-size: 2.2rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.15;
+  background: linear-gradient(90deg, {p["violet"]}, {p["coral"]});
+  -webkit-background-clip: text; background-clip: text; color: transparent; }}
+.it-section {{ font-weight: 800; font-size: 1.15rem; margin: 1.6rem 0 .2rem; }}
+.it-subtitle {{ opacity: .65; margin: .15rem 0 1.4rem; font-size: .95rem; }}
+[class*="st-key-tile-"] {{ border-radius: 18px !important; padding: .9rem 1.1rem !important;
+  background: rgba(128,128,128,.05); }}
+[data-testid="stMetricValue"] {{ font-weight: 800; }}
+[class*="st-key-rv-"] {{ border-radius: 16px !important; background: rgba(128,128,128,.03); }}
+[class*="st-key-short-"] {{ border-radius: 16px !important;
+  border-left: 5px solid {p["amber"]} !important; background: rgba(128,128,128,.03); }}
+[data-baseweb="tab-highlight"] {{ background-color: {p["violet"]} !important; }}
+button[data-baseweb="tab"][aria-selected="true"] p {{ color: {p["violet"]}; font-weight: 700; }}
+[data-testid="stDataFrame"] {{ border-radius: 14px; overflow: hidden; }}
+.it-chip {{ background: {p["violet"]}14 !important; border-color: {p["violet"]}40 !important; }}
+{kinds}{tiles}
+</style>
+"""
+
+
+#: One line explaining each kind of review item, shown under its title.
+_ISSUE_HELP = {
+    "Recipient not on file": "This address isn't a family email in TutorBird. "
+    "Which family was it for?",
+    "Sent to several families": "The email went to more than one family.",
+    "No invoice attached": "The subject looks like an invoice, but nothing was attached.",
+    "Which student?": "The attachment names a student the tracker couldn't confirm.",
+    "Student from another family": "The attachment names a student from a different "
+    "family than the one it was sent to.",
+    "Months guessed from send date": "No month in the filenames or subject, so the "
+    "month was guessed from when it was sent.",
+    "Staff payment": "A calendar note that may record a staff payment.",
+}
+
+
+def _email_card(email: EmailPreview) -> str:
+    """One email as HTML: recipients, subject and attachment chips (all escaped)."""
+    chips = (
+        "".join(f'<span class="it-chip">📎 {escape(a)}</span>' for a in email.attachments)
+        if email.attachments
+        else '<span class="it-muted">No attachments</span>'
+    )
+    return (
+        '<div class="it-email">'
+        f'<div class="it-row"><span class="it-label">To</span>'
+        f"<span>{escape(email.to) or '<span class=it-muted>(no recipients)</span>'}</span></div>"
+        f'<div class="it-row"><span class="it-label">Subject</span>'
+        f'<span class="it-subject">{escape(email.subject) or "(no subject)"}</span></div>'
+        f'<div class="it-chips">{chips}</div>'
+        "</div>"
+    )
+
+
+def _show_emails(item: ReviewRow) -> None:
+    """Left side of a review card: the email(s) behind it (headers and attachment
+    filenames only), or the calendar note for a staff item."""
+    if item.emails:
+        st.markdown("".join(_email_card(e) for e in item.emails), unsafe_allow_html=True)
+    elif item.kind == "Staff payment":
+        st.markdown(
+            f'<div class="it-email"><div class="it-row"><span class="it-label">Note</span>'
+            f"<span>{escape(item.source_text)}</span></div></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown('<div class="it-muted">Email details not stored.</div>', unsafe_allow_html=True)
+
+
+def _show_issue(item: ReviewRow) -> None:
+    """Right side of a review card: the issue (bold capitals), what it means, and the
+    suggested match."""
+    suggestion = (
+        f'<div class="it-suggest">Suggested: <b>{escape(item.proposed)}</b></div>'
+        if item.proposed
+        else ""  # nothing to suggest: no line at all
+    )
+    st.markdown(
+        f'<div class="it-issue" style="color:{_KIND_ACCENT.get(item.kind, ("", "inherit"))[1]}">'
+        f"{escape(item.kind)}</div>"
+        f'<div class="it-help">{escape(_ISSUE_HELP.get(item.kind, ""))}</div>'
+        f"{suggestion}",
+        unsafe_allow_html=True,
+    )
+
+
+# --------------------------------------------------------------------------- review actions
+# The dashboard's only writes: review decisions (and the address notes that go with
+# them). The flows are in ``services.review``; this only asks the questions.
+
+
+def _reconcile(repo: SqliteRepository) -> None:
+    """Recompute findings and email checks, as ``invoice-tracking reconcile`` does."""
+    config = load_config(get_settings())
+    ReconciliationService(
+        repository=repo,
+        rules=config.rules,
+        schedules=config.invoice_schedules(),
+        clock=SystemClock(),
+    ).run()
+
+
+def _save(key: str, action: Callable[[SqliteRepository], None]) -> None:
+    """Run a review decision, then re-run reconcile so the Invoices tab and tiles
+    reflect it at once; forget the card's answers and reload. If reconcile fails the
+    decision is still saved (a warning says the counts update on the next run)."""
+    repo = _repository()
+    try:
+        action(repo)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    st.session_state.pop(key, None)
+    try:
+        _reconcile(repo)
+    except Exception as exc:
+        st.session_state["reconcile_warning"] = (
+            f"Saved, but the invoices couldn't be updated ({type(exc).__name__}); "
+            "they will on the next `invoice-tracking run`."
+        )
+    else:
+        st.toast("Saved. Invoices updated.")
+    st.rerun()
+
+
+def _select(label: str, options: Sequence[Any], **kwargs: Any) -> Any:
+    """Every drop-down on the page: typing finds the options that contain the typed
+    text anywhere, ignoring case (e.g. a parent's last name, or a child's name in the
+    parent list)."""
+    return st.selectbox(
+        label,
+        options,
+        filter_mode="contains",
+        placeholder="Type to search",
+        **kwargs,
+    )
+
+
+def _linked(item: ReviewRow) -> list[LinkedStudent]:
+    """The students named in the email's attachments, each kept as suggested (no
+    drop-down: "Yes, it's an invoice" goes straight to the next question)."""
+    return [
+        LinkedStudent(review_id=s.review_id, household_id=s.household_id) for s in item.students
+    ]
+
+
+def _step_invoice(key: str, item: ReviewRow, state: dict[str, Any]) -> None:
+    """Step 1: is it an invoice for a student? Yes/No straight under the question;
+    "Yes" goes straight to step 2."""
+    st.markdown("**1. Is this an invoice for a student?**")
+    if state.get("step", 1) > 1:
+        st.caption("Yes, it's an invoice.")
+        return
+    yes, no = st.columns(2)
+    if yes.button("Yes, it's an invoice", key=f"{key}-yes", type="primary"):
+        state.update(step=2)
+        st.rerun()
+    if no.button("No", key=f"{key}-no"):
+        _save(
+            key,
+            lambda repo: reject_not_invoice(
+                repo, review_id=item.review_id, linked_students=_linked(item)
+            ),
+        )
+
+
+def _parent_picker(item: ReviewRow, data: DashboardData, state: dict[str, Any], key: str) -> str:
+    ids = [p.household_id for p in data.parents]
+    labels = {p.household_id: p.label for p in data.parents}
+    suggested = next((s.household_id for s in item.students if s.household_id in labels), None)
+    chosen: str = _select(
+        "Parent",
+        ids,
+        index=ids.index(suggested) if suggested in ids else 0,
+        format_func=lambda h: labels[h],
+        key=f"{key}-parent",
+    )
+    return chosen
+
+
+def _recipient_not_on_file(item: ReviewRow, data: DashboardData) -> None:
+    key = f"flow-{item.review_id}"
+    state = st.session_state.setdefault(key, {"step": 1})
+    _step_invoice(key, item, state)
+    if state["step"] < 2:
+        return
+    addresses = [a.address for a in item.addresses] or [item.source_text]
+    st.markdown(
+        f"**2. Is {escape(', '.join(addresses))} the right address for this family?**",
+        unsafe_allow_html=True,
+    )
+    if state["step"] == 2:
+        yes, no = st.columns(2)
+        if yes.button("Yes, it's right", key=f"{key}-addr-yes", type="primary"):
+            state.update(step=3, address_correct=True)
+            st.rerun()
+        if no.button("No, it's wrong", key=f"{key}-addr-no"):
+            state.update(address_correct=False, step=2.5)
+            st.rerun()
+        return
+    if state["step"] == 2.5 or not state.get("address_correct", True):
+        corrected = st.text_input(
+            "Correct address", key=f"{key}-correct", placeholder="name@example.com"
+        )
+        if state["step"] == 2.5:
+            if st.button("Continue", key=f"{key}-addr-next", type="primary"):
+                if normalize_email(corrected) is None:
+                    st.error("Enter the correct email address, e.g. name@example.com")
+                else:
+                    state.update(step=3, correct_address=corrected)
+                    st.rerun()
+            return
+    else:
+        st.caption("Yes, it's right.")
+    st.markdown("**3. Which parent is it for?**")
+    household = _parent_picker(item, data, state, key)
+    if st.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_unknown_recipient(
+                repo,
+                review_id=item.review_id,
+                linked_students=_linked(item),
+                is_invoice=True,
+                address_correct=state.get("address_correct", True),
+                correct_address=state.get("correct_address"),
+                household_id=household,
+            ),
+        )
+
+
+def _sent_to_several_families(item: ReviewRow, data: DashboardData) -> None:
+    key = f"flow-{item.review_id}"
+    state = st.session_state.setdefault(key, {"step": 1})
+    _step_invoice(key, item, state)
+    if state["step"] < 2:
+        return
+    on_file = [a for a in item.addresses if a.household_id]
+    st.markdown("**2. Was it meant for >1 family?**")
+    if state["step"] == 2:
+        yes, no = st.columns(2)
+        if yes.button("Yes, all of them", key=f"{key}-all", type="primary"):
+            _save(
+                key,
+                lambda repo: resolve_several_families(
+                    repo,
+                    review_id=item.review_id,
+                    households=[a.household_id for a in on_file if a.household_id],
+                    linked_students=_linked(item),
+                    is_invoice=True,
+                    intended_for_all=True,
+                ),
+            )
+        if no.button("No", key=f"{key}-one"):
+            state.update(step=3)
+            st.rerun()
+        return
+    st.markdown("**3. Which address was it meant for?**")
+    labels = {a.address: f"{a.address} ({a.parent})" for a in on_file}
+    chosen = _select("Address", list(labels), format_func=lambda a: labels[a], key=f"{key}-address")
+    household = next((a.household_id for a in on_file if a.address == chosen), None)
+    if st.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_several_families(
+                repo,
+                review_id=item.review_id,
+                households=[],
+                linked_students=_linked(item),
+                is_invoice=True,
+                intended_for_all=False,
+                chosen_household=household,
+            ),
+        )
+
+
+def _which_student(item: ReviewRow, data: DashboardData) -> None:
+    """1. Is it an invoice for a student? (No -> rejected.) 2. Which student? (drop-down,
+    pre-selected with the suggestion), shown only after "Yes"."""
+    key = f"flow-{item.review_id}"
+    state = st.session_state.setdefault(key, {"step": 1})
+    _step_invoice(key, item, state)
+    if state["step"] < 2:
+        return
+    labels = {o.student_id: o.label for o in data.students}
+    ids = list(labels)
+    st.markdown("**2. Which student is this invoice for?**")
+    chosen = _select(
+        "Student",
+        ids,
+        index=ids.index(item.proposed_id) if item.proposed_id in ids else 0,
+        format_func=lambda sid: labels[sid],
+        key=f"{key}-student",
+    )
+    if st.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_which_student(repo, review_id=item.review_id, student_id=chosen),
+        )
+
+
+def _student_from_another_family(item: ReviewRow) -> None:
+    key = f"flow-{item.review_id}"
+    state = st.session_state.setdefault(key, {"step": 1})
+    review_id = item.review_id
+    st.markdown("**1. Is this an invoice for a student?**")
+    if state["step"] == 1:
+        yes, no = st.columns(2)
+        if yes.button("Yes, it's an invoice", key=f"{key}-yes", type="primary"):
+            state.update(step=2)
+            st.rerun()
+        if no.button("No", key=f"{key}-no"):
+            _save(
+                key,
+                lambda repo: resolve_other_family_student(
+                    repo, review_id=review_id, is_invoice=False
+                ),
+            )
+        return
+    st.caption("Yes, it's an invoice.")
+    st.markdown("**2. Was the wrong student's invoice attached?**")
+    family = item.recipient_family or "the family it went to"
+    st.caption(
+        f"Yes: this invoice doesn't count. No: {family}'s invoices count as sent for that month."
+    )
+    wrong, right = st.columns(2)
+    if wrong.button("Yes, wrong invoice", key=f"{key}-wrong"):
+        _save(
+            key,
+            lambda repo: resolve_other_family_student(
+                repo, review_id=review_id, is_invoice=True, wrong_student_attached=True
+            ),
+        )
+    if right.button("No, it's right", key=f"{key}-right", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_other_family_student(
+                repo,
+                review_id=review_id,
+                is_invoice=True,
+                wrong_student_attached=False,
+                recipient_students=item.recipient_students,
+            ),
+        )
+
+
+def _guessed_months(item: ReviewRow) -> None:
+    key = f"flow-{item.review_id}"
+    st.markdown("**Which months does this invoice cover?**")
+    if not item.month_options or not item.email_message_id:
+        st.caption("The email's details aren't stored, so its months can't be offered.")
+        return
+    ticked = _month_checklist(item, key)
+    review_id, message_id = item.review_id, item.email_message_id
+    if st.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_guessed_months(
+                repo, review_id=review_id, email_message_id=message_id, months=ticked
+            ),
+        )
+
+
+def _month_checklist(item: ReviewRow, key: str) -> list[date]:
+    """Checkboxes for the 4 months up to the send month, the guess pre-ticked."""
+    return [
+        month
+        for month in item.month_options
+        if st.checkbox(
+            f"{month:%B %Y}", value=month == item.guessed_month, key=f"{key}-{month:%Y-%m}"
+        )
+    ]
+
+
+def _no_invoice_attached(item: ReviewRow) -> None:
+    key = f"flow-{item.review_id}"
+    state = st.session_state.setdefault(key, {"step": 1})
+    review_id, message_id = item.review_id, item.email_message_id or ""
+    st.markdown("**1. Is this an invoice for a student?**")
+    if state["step"] == 1:
+        yes, no = st.columns(2)
+        if yes.button("Yes, it's an invoice", key=f"{key}-yes", type="primary"):
+            state.update(step=2)
+            st.rerun()
+        if no.button("No", key=f"{key}-no"):
+            _save(
+                key,
+                lambda repo: resolve_no_attachment(
+                    repo, review_id=review_id, email_message_id=message_id, is_invoice=False
+                ),
+            )
+        return
+    st.caption("Yes, it's an invoice.")
+    st.markdown("**2. Is an attachment missing?**")
+    if state["step"] == 2:
+        missing, not_missing = st.columns(2)
+        if missing.button("Yes, it's missing", key=f"{key}-missing"):
+            _save(
+                key,
+                lambda repo: resolve_no_attachment(
+                    repo,
+                    review_id=review_id,
+                    email_message_id=message_id,
+                    is_invoice=True,
+                    attachment_missing=True,
+                ),
+            )
+        if not_missing.button("No, nothing's missing", key=f"{key}-sent", type="primary"):
+            if item.known_months:  # the subject names the months: count them now
+                _save(key, lambda repo: _count_as_sent(repo, item, months=()))
+            else:
+                state.update(step=3)
+                st.rerun()
+        return
+    st.caption("No, nothing's missing.")
+    st.markdown("**3. Which months does this invoice cover?**")
+    if not item.month_options:
+        st.caption("The email's details aren't stored, so its months can't be offered.")
+        return
+    ticked = _month_checklist(item, key)
+    if st.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(key, lambda repo: _count_as_sent(repo, item, months=ticked))
+
+
+def _count_as_sent(repo: SqliteRepository, item: ReviewRow, months: Sequence[date]) -> None:
+    resolve_no_attachment(
+        repo,
+        review_id=item.review_id,
+        email_message_id=item.email_message_id or "",
+        is_invoice=True,
+        attachment_missing=False,
+        students=len(item.recipient_students),
+        known_months=item.known_months,
+        ticked_months=months,
+    )
+
+
+def _review_actions(item: ReviewRow, data: DashboardData) -> None:
+    """The questions for this kind of item; other kinds keep their buttons disabled."""
+    if item.kind == "Recipient not on file" and data.parents:
+        _recipient_not_on_file(item, data)
+    elif item.kind == "Sent to several families":
+        _sent_to_several_families(item, data)
+    elif item.kind == "Student from another family":
+        _student_from_another_family(item)
+    elif item.kind == "Which student?" and data.students:
+        _which_student(item, data)
+    elif item.kind == "Months guessed from send date":
+        _guessed_months(item)
+    elif item.kind == "No invoice attached":
+        _no_invoice_attached(item)
+    else:
+        accept, reject = st.columns(2)
+        # TODO(task: dashboard): call ReviewDecisions.decide, offer Reassign.
+        # TODO(task: dashboard): confirm deduced invoice months. For review
+        # items of kind "months deduced" (rule 3 TODO in
+        # services/reconciliation.py):
+        # 1. Show the family, the email subject and its invoice filenames, and
+        #    the deduced count per month, e.g. "August 2, September 1".
+        # 2. Confirm button -> ReviewDecisions.decide(review_id, ACCEPTED).
+        # 3. Correct button -> a number input per month the email could cover
+        #    (the deduced months, plus any month the manager adds). The total
+        #    must equal the email's month-less invoice count; show an error
+        #    otherwise. Save with ReviewDecisions.correct_invoice_months, then
+        #    tell the manager the counts update on the next reconcile run.
+        # 4. On the Invoices tab, mark rows that still depend on an unanswered
+        #    item "months unconfirmed".
+
+        accept.button("Accept", key=f"accept-{item.review_id}", disabled=True)
+        reject.button("Reject", key=f"reject-{item.review_id}", disabled=True)
+
+
+def _show_short_emails(data: DashboardData) -> None:
+    """Below the review cards: invoice emails that carried fewer invoices than due, each
+    with a "Resolved" button that hides it for good."""
+    if not data.short_emails:
+        return
+    st.markdown(
+        '<div class="it-section">Incomplete emails</div>'
+        '<div class="it-help">These emails had fewer invoices than were due. Mark one '
+        "resolved once you've dealt with it.</div>",
+        unsafe_allow_html=True,
+    )
+    for n, email in enumerate(data.short_emails):
+        with st.container(border=True, key=f"short-{n}"):
+            info, action = st.columns([4, 1], vertical_alignment="center")
+            found, expected = email.invoices.split("/")
+            missing = (
+                f'<div class="it-help">Missing: <b>{escape(email.missing)}</b></div>'
+                if email.missing
+                else ""
+            )
+            info.markdown(
+                f'<div class="it-issue" style="color:{PALETTE["amber"]}">'
+                f"{escape(email.family)}</div>"
+                f'<div class="it-help">Sent {email.sent_on:%d %b %Y} · {escape(email.months)} · '
+                f"{found} of {expected} invoices</div>{missing}",
+                unsafe_allow_html=True,
+            )
+            message_id = email.email_message_id
+            if action.button("Resolved", key=f"resolved-{n}"):
+                _save(
+                    f"short-{n}",
+                    lambda repo, m=message_id: repo.resolve_email_check(m),  # type: ignore[misc]
+                )
+
+
+#: Extra width on top of autofit for every table column: about two inches at a standard
+#: 96 pixels per inch.
+EXTRA_COLUMN_WIDTH_PX = 192
+#: Rough width of one character of table text, and the cell padding, in pixels.
+_CHAR_PX, _PADDING_PX = 8, 24
+
+
+def _column_widths(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Each column's autofit width (its longest value or header, estimated from the
+    number of characters) plus ``EXTRA_COLUMN_WIDTH_PX``."""
+    widths: dict[str, int] = {}
+    for row in rows:
+        for column, value in row.items():
+            chars = max(len(column), len("" if value is None else str(value)))
+            widths[column] = max(widths.get(column, 0), chars)
+    return {
+        column: chars * _CHAR_PX + _PADDING_PX + EXTRA_COLUMN_WIDTH_PX
+        for column, chars in widths.items()
+    }
+
+
+def _table(items: Any) -> None:
+    """Every table on the page: each column autofits its contents plus about two inches
+    (``EXTRA_COLUMN_WIDTH_PX``); the table is only as wide as its columns, and centred."""
+    rows = _rows(items)
+    widths = _column_widths(rows)
+    with st.container(horizontal_alignment="center"):  # centred on the page
+        st.dataframe(
+            rows,
+            width="content",
+            hide_index=True,
+            column_config={
+                column: st.column_config.Column(width=px) for column, px in widths.items()
+            },
+        )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _auto_refresh() -> None:
+    """Rerun the whole page when a sync has written new data since the last render."""
+    try:
+        latest = _repository().get_last_sync_at()
+    except Exception:  # store not initialised yet: nothing to watch
+        return
+    seen = st.session_state.get("last_sync_seen")
+    st.session_state["last_sync_seen"] = latest
+    if seen is not None and latest != seen:
+        st.rerun(scope="app")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Invoice & staff payment tracker", page_icon="🧾", layout="wide")
+    st.markdown(_theme_css(), unsafe_allow_html=True)
+    if warning := st.session_state.pop("reconcile_warning", None):
+        st.warning(warning)
+    data = _load()
+    if data.is_placeholder:
+        st.info(
+            "No data yet: run `invoice-tracking run` (or `sync` then `reconcile`). "
+            "Showing fictional placeholder data meanwhile."
+        )
+    _auto_refresh()
+
+    s = data.summary
+    synced = (
+        f"Last sync {s.last_sync_at.astimezone():%a %d %b, %H:%M}"
+        if s.last_sync_at
+        else "Never synced"
+    )
+    st.markdown(
+        '<div class="it-title">Invoice &amp; staff payment tracker</div>'
+        f'<div class="it-subtitle">{escape(synced)}</div>',
+        unsafe_allow_html=True,
+    )
+    values = {
+        "overdue": (s.invoices_overdue, f"{s.invoices_past_due} past their due date"),
+        "staff": (s.staff_overdue, f"{s.staff_due} due"),
+        "review": (s.review_pending, None),
+    }
+    for col, (key, label, _) in zip(st.columns(3, gap="medium"), _TILES, strict=True):
+        with col, st.container(border=True, key=f"tile-{key}"):
+            value, hint = values[key]
+            st.metric(label, value, help=hint)
+
+    review_tab, invoices_tab, staff_tab = st.tabs(["Review queue", "Invoices", "Staff payments"])
+    with review_tab:
+        st.markdown(_CARD_CSS, unsafe_allow_html=True)
+        if not data.review and not data.short_emails:
+            st.success("Nothing to review.")
+        for n, item in enumerate(data.review):
+            slug = _KIND_ACCENT.get(item.kind, ("other", ""))[0]
+            with st.container(border=True, key=f"rv-{slug}-{n}"):
+                email_col, item_col = st.columns([3, 2], gap="large")
+                with email_col:
+                    _show_emails(item)
+                with item_col:
+                    _show_issue(item)
+                    _review_actions(item, data)
+        _show_short_emails(data)
+    with invoices_tab:
+        _table(data.invoices)
+    with staff_tab:
+        _table(data.staff)
+
+
+if __name__ == "__main__":
+    main()

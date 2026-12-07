@@ -1,0 +1,109 @@
+[
+  {
+    "message_id": "msg-fake-001",
+    "thread_id": "thr-fake-001",
+    "sent_at": "2026-10-15T09:12:00-04:00",
+    "to": [
+      "parent.example@family.example.test"
+    ],
+    "subject": "Invoices for Alex and Jamie - September",
+    "attachment_names": [
+      "Invoice to Alex_September 2026.pdf",
+      "Invoice to Jamie_ September 2026 (1).pdf"
+    ]
+  },
+  {
+    "message_id": "msg-fake-002",
+    "thread_id": "thr-fake-002",
+    "sent_at": "2026-11-02T18:40:00-04:00",
+    "to": [
+      "sample.household@family.example.test"
+    ],
+    "subject": "Your statement",
+    "attachment_names": [
+      "Invoice_1002.pdf",
+      "lesson-notes.docx"
+    ]
+  },
+  {
+    "message_id": "msg-fake-003",
+    "thread_id": "thr-fake-003",
+    "sent_at": "2026-11-03T10:00:00-05:00",
+    "to": [
+      "someone@unrelated.example.test"
+    ],
+    "subject": "Lunch on Friday?",
+    "attachment_names": []
+  },
+  {
+    "message_id": "msg-fake-004",
+    "thread_id": "thr-fake-004",
+    "sent_at": "2026-11-07T08:05:00-05:00",
+    "to": [
+      "parent.example@family.example.test"
+    ],
+    "subject": "Invoices for November",
+    "attachment_names": []
+  },
+  {
+    "message_id": "msg-fake-005",
+    "thread_id": "thr-fake-005",
+    "sent_at": "2026-11-08T11:30:00-05:00",
+    "to": [
+      "sample.household@family.example.test"
+    ],
+    "subject": "Invoices for September and October",
+    "attachment_names": [
+      "Invoice Jordan_ September 2026.pdf",
+      "Invoice to Jordan Sample_October.pdf"
+    ]
+  },
+  {
+    "message_id": "msg-fake-006",
+    "thread_id": "thr-fake-006",
+    "sent_at": "2026-11-03T16:20:00-05:00",
+    "to": [
+      "parent.example@family.example.test"
+    ],
+    "subject": "Invoice for October",
+    "attachment_names": [
+      "Invoice to Taylor_October 2026.pdf"
+    ]
+  },
+  {
+    "message_id": "msg-fake-007",
+    "thread_id": "thr-fake-002",
+    "sent_at": "2026-11-04T09:00:00-05:00",
+    "to": [
+      "sample.household@family.example.test"
+    ],
+    "subject": "Re: Your statement",
+    "attachment_names": []
+  },
+  {
+    "message_id": "msg-fake-008",
+    "thread_id": "thr-fake-008",
+    "sent_at": "2026-11-05T10:15:00-05:00",
+    "to": [
+      "parent.example@family.example.test"
+    ],
+    "subject": "October 2026",
+    "attachment_names": [
+      "Invoice to Jamie_October 2026.pdf"
+    ]
+  },
+  {
+    "message_id": "msg-fake-009",
+    "thread_id": "thr-fake-009",
+    "sent_at": "2026-11-10T14:00:00-05:00",
+    "to": [
+      "parent.example@family.example.test"
+    ],
+    "subject": "Invoices for September and October",
+    "attachment_names": [
+      "Invoice to Alex_September 2026.pdf",
+      "Invoice to Jamie_September 2026.pdf",
+      "Invoice to Alex_October 2026.pdf"
+    ]
+  }
+]

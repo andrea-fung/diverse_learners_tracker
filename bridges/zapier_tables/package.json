@@ -1,0 +1,16 @@
+{
+  "name": "invoice-tracking-zapier-tables-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Reads Zapier Tables records via the Zapier SDK and prints JSON for invoice_tracking.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "read": "node read.mjs"
+  },
+  "dependencies": {
+    "@zapier/zapier-sdk": "0.118.0"
+  }
+}

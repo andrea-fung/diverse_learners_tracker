@@ -1,0 +1,46 @@
+# ---- Secrets: never commit ------------------------------------------------
+.env
+.env.*
+!.env.example
+secrets/*
+!secrets/README.md
+*credentials*.json
+*client_secret*.json
+*token*.json
+*.pem
+*.key
+
+# ---- Personal config (real names / schedules) ------------------------------
+config/staff.yaml
+config/invoice_schedules.yaml
+
+# ---- Local data (contains personal data) -----------------------------------
+data/*
+!data/.gitkeep
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+logs/
+
+# ---- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- Node bridge -----------------------------------------------------------
+node_modules/
+
+# ---- Editors / OS ----------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/

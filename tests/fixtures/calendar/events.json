@@ -1,0 +1,50 @@
+[
+  {
+    "event_id": "evt-fake-001",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-03T09:00:00-05:00",
+    "ends_at": "2026-11-03T09:15:00-05:00",
+    "title": "paid Casey",
+    "notes": null
+  },
+  {
+    "event_id": "evt-fake-002",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-04T12:00:00-05:00",
+    "ends_at": "2026-11-04T12:30:00-05:00",
+    "title": "Admin",
+    "notes": "Morgan paid - October sessions"
+  },
+  {
+    "event_id": "evt-fake-003",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-05T17:00:00-05:00",
+    "ends_at": "2026-11-05T17:10:00-05:00",
+    "title": "staff member paid",
+    "notes": null
+  },
+  {
+    "event_id": "evt-fake-004",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-06T08:00:00-05:00",
+    "ends_at": "2026-11-06T08:30:00-05:00",
+    "title": "pay Sam?",
+    "notes": "check hours first"
+  },
+  {
+    "event_id": "evt-fake-005",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-07T19:00:00-05:00",
+    "ends_at": "2026-11-07T21:00:00-05:00",
+    "title": "Dinner with friends",
+    "notes": null
+  },
+  {
+    "event_id": "evt-fake-006",
+    "calendar_name": "Personal",
+    "starts_at": "2026-11-08T10:00:00-05:00",
+    "ends_at": "2026-11-08T10:05:00-05:00",
+    "title": "Paid Mo and Sammy",
+    "notes": null
+  }
+]
