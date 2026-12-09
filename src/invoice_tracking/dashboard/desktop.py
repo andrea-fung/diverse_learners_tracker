@@ -5,4 +5,3 @@ Responsibilities will be:
 3. Wait until the server is ready.
 4. Open a pywebview window pointing to http://127.0.0.1:8501.
 5. Shut down the Streamlit process when the desktop window closes."""
-

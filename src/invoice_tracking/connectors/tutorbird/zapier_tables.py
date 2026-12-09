@@ -7,9 +7,9 @@ Data flow (docs/adr/0002)::
         --> this class (validates JSON into domain models)
 
 Zapier Tables has no public REST API. The official Zapier SDK is TypeScript-only,
-so a small Node script is run as a subprocess. It reads the Zapier client ID and secret
-from the repo's ``.env`` itself; secrets never go on the command line (argv shows up in
-``ps``).
+so a small Node script is run as a subprocess. It gets the Zapier client ID and secret
+in its environment, from the settings (the data home's ``.env``); secrets never go on
+the command line (argv shows up in ``ps``).
 
 Invoices table: its 18 fields are listed in ``INVOICE_TABLE_FIELDS`` (confirmed from the
 manager's Zapier Table). Things the code must handle:
@@ -295,8 +295,8 @@ class ZapierTablesSource:
     def _read_table(self, table_id: str) -> list[dict[str, Any]]:
         """Run ``node read.mjs --table <id>`` and parse its JSON array of records.
 
-        The bridge reads the Zapier client ID and secret from the repo's ``.env``
-        itself, so no secrets are passed here (and none go on the command line). Raises
+        The Zapier client ID and secret go to the bridge in its environment
+        (``_bridge_env``), never on the command line. Raises
         ``TutorBirdSourceError`` with a clear message if the table ID is missing, Node
         or the bridge's node_modules are missing, the bridge fails, or its output isn't
         a list of ``{"id", "data"}`` records. Never logs record contents.
@@ -307,7 +307,7 @@ class ZapierTablesSource:
             )
         args = ["node", "read.mjs", "--table", table_id]
         runner = self._runner or self._run_bridge
-        output = runner(args, dict(os.environ))
+        output = runner(args, self._bridge_env())
         try:
             records = json.loads(output)
         except ValueError as exc:
@@ -317,6 +317,24 @@ class ZapierTablesSource:
         ):
             raise TutorBirdSourceError("Zapier bridge output is not a list of records")
         return records
+
+    def _bridge_env(self) -> dict[str, str]:
+        """The bridge's environment: this process's, plus the Zapier client ID and secret
+        from the settings (the data home's ``.env``). The environment, not the command
+        line, because argv shows up in ``ps``."""
+        client_id = self._client_id.get_secret_value() if self._client_id else ""
+        client_secret = self._client_secret.get_secret_value() if self._client_secret else ""
+        if not client_id or not client_secret:
+            raise TutorBirdSourceError(
+                "Zapier client ID and secret are not set: add INVOICE_TRACKING_ZAPIER_CLIENT_ID "
+                "and INVOICE_TRACKING_ZAPIER_CLIENT_SECRET to the data home's .env "
+                "(`invoice-tracking home show` prints where it is)"
+            )
+        return {
+            **os.environ,
+            "INVOICE_TRACKING_ZAPIER_CLIENT_ID": client_id,
+            "INVOICE_TRACKING_ZAPIER_CLIENT_SECRET": client_secret,
+        }
 
     def _run_bridge(self, args: Sequence[str], env: Mapping[str, str]) -> str:
         """Default ``BridgeRunner``: run the bridge with subprocess in ``bridge_dir``."""

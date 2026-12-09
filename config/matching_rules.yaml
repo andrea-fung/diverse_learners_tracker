@@ -48,13 +48,16 @@ email:
   # Attachment filenames that count as one invoice each.
   invoice_attachment_patterns:
     - id: invoice_pdf
-      pattern: '^invoice.*\.pdf$'
+      # Stray spaces, underscores or dashes before "Invoice" are allowed: seen in a real
+      # sent email (Dec 2026) as "_Invoice to <name>_<Month> <Year>.pdf".
+      pattern: '^[\s_-]*invoice.*\.pdf$'
   # For a file that is an invoice (above): read the student and billing month from its
   # name so reconcile can match it to one student (docs/adr/0014). Tried in order, first
   # match wins; needs (?P<name>) and (?P<month>), (?P<year>) is optional. Seen in real
   # sent emails (Nov 2026): "Invoice to <name>_<Month> <Year>.pdf", also "_<Month><Year>",
   # "_ <Month> <Year>", "_<Month>" (no year), "Invoice <name>_..." (no "to"), and a
-  # " (1)" copy suffix. An invoice no pattern here can read counts toward the family.
+  # " (1)" copy suffix, and a leading "_" (Dec 2026). An invoice no pattern here can
+  # read counts toward the family.
   invoice_attachment_name_patterns:
     - id: invoice_to_student_month
-      pattern: '^invoice\s+(?:to\s+)?(?P<name>[^_]+?)\s*_\s*(?P<month>[a-z]+)\.?\s*(?P<year>\d{4})?\s*(?:\(\d+\))?\.pdf$'
+      pattern: '^[\s_-]*invoice\s+(?:to\s+)?(?P<name>[^_]+?)\s*_\s*(?P<month>[a-z]+)\.?\s*(?P<year>\d{4})?\s*(?:\(\d+\))?\.pdf$'

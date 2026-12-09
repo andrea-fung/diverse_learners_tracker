@@ -9,14 +9,19 @@ Each stage runs on its own::
     invoice-tracking reconcile      # compute on-time / late / overdue findings
     invoice-tracking remind         # email the manager about overdue items (dry run by default)
     invoice-tracking run            # sync -> reconcile -> remind (what launchd runs every 5 days)
-    invoice-tracking dashboard      # open the local tracker dashboard
+    invoice-tracking dashboard      # open the local tracker dashboard (in the browser)
+    invoice-tracking desktop        # the same dashboard in its own window
     invoice-tracking auth gmail     # one-time Gmail login (read + send to yourself)
     invoice-tracking auth test-email  # send one test email to yourself
+    invoice-tracking home show      # where the database, config and secrets live
+    invoice-tracking home migrate   # one-time: copy them from the project folder
+    invoice-tracking home update-rules  # after a code update: the new default rules
 """
 
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -25,9 +30,11 @@ from typing import Annotated
 
 import typer
 
+from invoice_tracking.dashboard.flags import STREAMLIT_FLAGS, as_cli_args
 from invoice_tracking.domain.enums import InvoiceStatus, ReminderOutcome
 from invoice_tracking.domain.models import Reminder, ReminderRequest
 from invoice_tracking.domain.schedules import InvoiceScheduleBook
+from invoice_tracking.home import MigrationError, describe_home, migrate_home, update_rules
 from invoice_tracking.logging_config import configure_logging, get_logger
 from invoice_tracking.ports import EmailSender, Repository
 from invoice_tracking.services.reconciliation import ReconciliationReport, ReconciliationService
@@ -37,7 +44,18 @@ from invoice_tracking.services.reminders import (
     requests_from_findings,
 )
 from invoice_tracking.services.sync import SyncReport, SyncService
-from invoice_tracking.settings import AppConfig, ConfigError, Settings, get_settings, load_config
+from invoice_tracking.settings import (
+    AppConfig,
+    ConfigError,
+    Settings,
+    default_config_dir,
+    get_settings,
+    home_dir,
+    load_config,
+    seed_home,
+    unmigrated_files,
+    unmigrated_message,
+)
 from invoice_tracking.storage.db import init_db, make_engine
 
 app = typer.Typer(
@@ -48,6 +66,8 @@ app = typer.Typer(
 )
 auth_app = typer.Typer(help="One-time Gmail login (read sent mail, send to yourself).")
 app.add_typer(auth_app, name="auth")
+home_app = typer.Typer(help="The data home: where the database, config and secrets live.")
+app.add_typer(home_app, name="home")
 
 log = get_logger(__name__)
 
@@ -56,10 +76,23 @@ def _settings() -> Settings:
     return get_settings()
 
 
+#: Commands that still run while the data hasn't moved to the home (they move it).
+_RUN_BEFORE_MIGRATION = frozenset({"home"})
+
+
 @app.callback()
-def _main() -> None:
-    """Configure logging once for every command."""
-    configure_logging(_settings())
+def _main(ctx: typer.Context) -> None:
+    """Configure logging once for every command, and stop if the data hasn't moved to
+    the home yet (rather than start a second, empty database there)."""
+    settings = _settings()
+    configure_logging(settings)
+    if ctx.invoked_subcommand in _RUN_BEFORE_MIGRATION:
+        return
+    unmigrated = unmigrated_files(Path.cwd(), settings)
+    if unmigrated:
+        typer.secho(unmigrated_message(unmigrated), err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2)
+    seed_home(home_dir(), default_config_dir())  # first run: folders + default config
 
 
 def _stage(name: str, body: Callable[[], None]) -> None:
@@ -446,6 +479,76 @@ def run(live: LiveOption = False) -> None:
     _stage("remind", lambda: _remind(dry_run))
 
 
+# --------------------------------------------------------------------------- home
+
+
+@home_app.command("show")
+def home_show() -> None:
+    """Where the tracker keeps everything, and what is there (no file contents)."""
+    settings = _settings()
+    for entry in describe_home(settings):
+        mark = "ok     " if entry.exists else "missing"
+        typer.echo(f"{mark}  {entry.label:<24} {entry.path}")
+    unmigrated = unmigrated_files(Path.cwd(), settings)
+    if unmigrated:
+        typer.secho(unmigrated_message(unmigrated), err=True, fg=typer.colors.YELLOW)
+
+
+@home_app.command("migrate")
+def home_migrate(
+    source: Annotated[
+        Path, typer.Option("--from", help="The project folder holding data/, config/, .env.")
+    ] = Path(),
+) -> None:
+    """Copy the database, config, secrets and .env from the project folder into the
+    home. Copies only: the originals stay. Refuses if the home already has a database."""
+    try:
+        report = migrate_home(
+            source.resolve(), _settings(), defaults_dir=default_config_dir(), home=home_dir()
+        )
+    except (MigrationError, sqlite3.Error) as exc:
+        typer.secho(f"Nothing moved: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2) from None
+    for path in report.copied:
+        typer.echo(f"copied   {path}")
+    for path in report.kept:
+        typer.secho(f"kept     {path} (already there with different contents)", fg="yellow")
+    for path in report.missing:
+        typer.echo(f"absent   {path} (nothing to copy)")
+    seed_home(home_dir(), default_config_dir())  # any config file still missing
+    typer.secho(f"\nDone. The tracker now uses {home_dir()}.", fg=typer.colors.GREEN)
+    typer.echo(
+        "Check with `invoice-tracking home show` and open the dashboard. The originals "
+        "in the project folder were not changed; archive them once you're happy."
+    )
+
+
+@home_app.command("update-rules")
+def home_update_rules(
+    check: Annotated[
+        bool, typer.Option("--check", help="Only say what would change; write nothing.")
+    ] = False,
+) -> None:
+    """Replace the home's rules.yaml and matching_rules.yaml with the project's current
+    defaults, after a code update. Each file that changes is backed up first. Never
+    touches staff.yaml, invoice_schedules.yaml, .env or the database."""
+    result = update_rules(_settings().config_dir, default_config_dir(), check=check)
+    would = "would " if check else ""
+    for i, path in enumerate(result.updated):
+        saved = f" (previous copy: {result.backups[i]})" if i < len(result.backups) else ""
+        typer.secho(f"{would}update  {path}{saved}", fg=typer.colors.YELLOW)
+    for path in result.added:
+        typer.echo(f"{would}add     {path}")
+    for path in result.unchanged:
+        typer.echo(f"same        {path}")
+    if not (result.updated or result.added):
+        typer.secho("The rules are already up to date.", fg=typer.colors.GREEN)
+    elif check:
+        typer.echo("Run without --check to update them.")
+    else:
+        typer.secho("Rules updated. They apply from the next run.", fg=typer.colors.GREEN)
+
+
 # --------------------------------------------------------------------------- dashboard
 
 
@@ -453,18 +556,28 @@ def run(live: LiveOption = False) -> None:
 def dashboard(
     port: Annotated[int, typer.Option(help="Local port to serve on.")] = 8501,
 ) -> None:
-    """Open the tracker dashboard at http://localhost:<port> (local only)."""
+    """Open the tracker dashboard at http://127.0.0.1:<port> (this Mac only)."""
     if importlib.util.find_spec("streamlit") is None:
         typer.secho('Streamlit is not installed: pip install -e ".[dashboard]"', err=True)
         raise typer.Exit(code=1)
     app_path = Path(__file__).parent / "dashboard" / "app.py"
     command = [
         sys.executable, "-m", "streamlit", "run", str(app_path),
-        "--server.address", "localhost", "--server.port", str(port),
-        "--browser.gatherUsageStats", "false",
-        "--theme.primaryColor", "#6D5DF6",  # the dashboard's violet accent (buttons)
+        *as_cli_args({**STREAMLIT_FLAGS, "server.port": str(port)}),
     ]  # fmt: skip
     raise typer.Exit(code=subprocess.call(command))  # noqa: S603 (fixed argv, no shell)
+
+
+@app.command()
+def desktop() -> None:
+    """Open the dashboard in its own window (the desktop app, run from the source)."""
+    missing = [m for m in ("streamlit", "webview") if importlib.util.find_spec(m) is None]
+    if missing:
+        typer.secho('Not installed: pip install -e ".[dashboard,desktop]"', err=True)
+        raise typer.Exit(code=1)
+    from invoice_tracking.desktop.launcher import main as run_app
+
+    raise typer.Exit(code=run_app())
 
 
 # --------------------------------------------------------------------------- auth

@@ -23,6 +23,7 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[No
         if key.startswith("INVOICE_TRACKING_"):
             monkeypatch.delenv(key)
     monkeypatch.chdir(tmp_path)  # a stray .env in the repo root is not picked up
+    monkeypatch.setenv("INVOICE_TRACKING_HOME", str(tmp_path / "home"))  # never the real home
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

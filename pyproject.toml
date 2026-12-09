@@ -32,6 +32,13 @@ calendar = [
 dashboard = [
     "streamlit>=1.37",
 ]
+# The desktop app: a native window over the dashboard (docs/DESKTOP_APP.md). macOS only.
+desktop = [
+    "pywebview==6.2.1; sys_platform == 'darwin'",
+    # Builds the .app (`make app`); not bundled into it.
+    "pyinstaller==6.22.3; sys_platform == 'darwin'",
+    "pyinstaller-hooks-contrib==2026.10; sys_platform == 'darwin'",
+]
 dev = [
     "pytest>=8.2",
     "pytest-cov>=5.0",
@@ -43,6 +50,7 @@ dev = [
 
 [project.scripts]
 invoice-tracking = "invoice_tracking.cli:app"
+invoice-tracking-desktop = "invoice_tracking.desktop.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/invoice_tracking"]

@@ -20,7 +20,8 @@ each stage needs the ones above it.
 
 - **All TutorBird data comes from Zapier Tables** (students and invoices; family
   payments are not tracked), read
-  through the Node bridge with the Zapier client ID and secret from `.env`. There is
+  through the Node bridge with the Zapier client ID and secret from the data home's
+  `.env`. There is
   **no CSV import and no history backfill**: invoices are tracked from when the Zap
   starts ([ADR 0002](adr/0002-tutorbird-access-via-zapier-tables.md)).
 - **A "family" is a household:** students sharing a family email, a Parent Contact 1
@@ -37,6 +38,11 @@ each stage needs the ones above it.
 - **An email's family comes from its To address only**, never from names in the
   email. An email to an address not on file goes to review. Gmail reads headers and
   attachment filenames only (no body, no Cc).
+- **Settings and data live in one data home** (Dec 2026):
+  `~/Library/Application Support/Diverse-learners/Invoice Tracker/` holds the database,
+  `.env`, `config/` and `secrets/`. Edit settings there; the project folder holds code
+  and templates only, so the copies there go to GitHub with no personal data
+  ([DESKTOP_APP.md](DESKTOP_APP.md) sections 0 and 4).
 
 ---
 
@@ -133,6 +139,11 @@ These are guesses in the code today. Check them before building on them.
       Run with a **test account** (Dec 2026): login, search and the headers-only
       fetch work on real Gmail, and the one real invoice email was found and its
       attachment recognised.
+      **New OAuth client (8 Dec 2026):** a new Desktop app client replaced the old one
+      in the data home's `secrets/`, and `auth gmail` was run again so the token comes
+      from it (a token only works with the client that issued it). Checked the same
+      day: both permissions granted, and a sync read Gmail (7 new invoice emails,
+      18 students, 16 invoices, 3 review items added).
 - [x] **List sent messages** since the last sync (`GmailReader.list_sent_messages`):
       To, Subject, send time and **attachment filenames only**. Gmail is asked for those
       fields alone, so bodies and attachment contents are never downloaded. Decided Dec
@@ -143,7 +154,9 @@ These are guesses in the code today. Check them before building on them.
 
 - [x] **Is it an invoice email?** `EmailInvoiceParser.is_invoice_email` in
       [email_parser.py](../src/invoice_tracking/parsers/email_parser.py):
-      - has a `^invoice.*\.pdf$` attachment → invoice email, whatever the subject;
+      - has a `^[\s_-]*invoice.*\.pdf$` attachment → invoice email, whatever the
+        subject (stray spaces, underscores or dashes before "Invoice" allowed since
+        8 Dec 2026, after a real "_Invoice to …_September 2026.pdf" was missed);
       - a reply (`Re:`) with no invoice attachment → skip;
       - not a reply, subject looks like an invoice, no invoice attachment → review.
 
@@ -387,6 +400,15 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       can't overwrite them; reads return them as the email's months and reconcile spreads
       its invoices over them, oldest first.
 - [ ] **Months deduced from the subject** (rule 3b) are still used without asking.
+- [ ] **TODO: invoices shown as due for months before a student joined** (found Dec
+      2026). The Invoices tab lists overdue invoices for months before a new student
+      became a client, because "Date Started" is blank for every student and an Active
+      student is then expected for every due date in the look-back window.
+      - Workaround now: fill in the student's "Date Started", in TutorBird and in the
+        Zapier students Table (the Zap triggers on new students only, so an edit may
+        not reach the Table), then `invoice-tracking run`.
+      - Fix: "Student status history" in section 9 (count a student only from when
+        they were first seen Active).
 - [x] **Recipient-check items.** "Recipient not on file" and "Sent to several
       families" cards (see "Guided review flows").
 
@@ -397,22 +419,63 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       First full dry run (Dec 2026, test mailbox) worked end to end.
 - [ ] **Switch Gmail to the manager's account** before going live: run
       `invoice-tracking auth gmail` again, signing in as the manager, and set
-      `INVOICE_TRACKING_MANAGER_EMAIL` to that address. It replaces the test token. If the consent screen is in
-      Testing mode, add the manager as a test user first, or publish the app.
-- [ ] **Start from a fresh database before the first `--live` run.** The local
-      database (`data/invoice_tracking.db`) holds the **test** mailbox, so it shows 54
-      overdue reminders that aren't real; a live run would send them and mark them sent
-      for good. After switching Gmail to the manager's account:
-      1. move the old database aside (e.g. rename it to `invoice_tracking.test.db`);
+      `INVOICE_TRACKING_MANAGER_EMAIL` (in the data home's `.env`) to that address. It
+      replaces the test token. The new OAuth client (8 Dec 2026) can be kept: if its
+      consent screen is in Testing mode, add the manager as a test user first, or
+      publish the app.
+- [ ] **Start from a fresh database before the first `--live` run.** The database
+      (`data/invoice_tracking.db` in the data home,
+      `~/Library/Application Support/Diverse-learners/Invoice Tracker/`) holds the
+      **test** mailbox, so it shows 64 overdue findings (8 Dec 2026) that aren't real; a
+      live run would send them and mark them sent for good. After switching Gmail to
+      the manager's account:
+      1. with the app closed, move the old database aside (e.g. rename it to
+         `invoice_tracking.test.db` in the same `data/` folder, together with its
+         `-wal` and `-shm` files if present);
       2. `invoice-tracking run` (dry run): sync, reconcile and remind rebuild it from
          the manager's mailbox (the first sync reads 120 days back);
       3. check the result with `invoice-tracking remind --preview`;
       4. only then `invoice-tracking remind --live`.
 - [ ] **launchd job every 5 days** ([ADR 0012](adr/0012-scheduling-every-five-days.md)).
       Start in dry run, and switch to live once a few dry runs look right.
+- [x] **Desktop app, DL Tracker** (Dec 2026, [DESKTOP_APP.md](DESKTOP_APP.md)): the
+      dashboard in its own Mac window, built with `make app` (needs Apple's Command
+      Line Tools). Installed in Applications. Closing or quitting stops the dashboard
+      server and logs it.
+      - [x] **Data moved to the data home** (`invoice-tracking home migrate`), shared by
+            the app, the CLI and the launchd job. Checked 8 Dec 2026: every file
+            identical and every database table with the same row count.
+      - [x] **Old copies archived** (8 Dec 2026): `.env`, the database, the old Gmail
+            files and the real `staff.yaml` / `invoice_schedules.yaml` moved out of the
+            project folder into the data home's
+            `archive/project-folder-2026-12-08/`. Nothing deleted.
+      - [ ] Confirm on the installed app that the window shows the real data and a
+            review decision saves (DESKTOP_APP.md section 10). The 3 review items from
+            the 8 Dec sync are there to try it on.
+      - [ ] Decide about `data/samples/` (saved emails and a students file for the
+            offline parser check in `tests/local/`): it's gitignored, but if the
+            samples are real they're personal data in the project folder. Keep it, or
+            move it to the data home and point `tests/local/` there.
 
 ## 9. Later features
 
+- [ ] **Settings tab in the app.** Change the rules, schedules and staff list from the
+      dashboard instead of editing YAML files. Build a `ConfigStore` in `settings.py`
+      that validates with the existing models, writes atomically and keeps a `.bak`
+      ([DESKTOP_APP.md](DESKTOP_APP.md) section 9). Could include "reset to default" for
+      the rules files (`home update-rules` does this from the CLI, section 4).
+- [ ] **App icon.** Add `packaging/icon.icns` ([packaging/README.md](../packaging/README.md)).
+- [ ] **The real tracker on another Mac.** Decided (Dec 2026): the other Mac runs the
+      real tracker for the same business (sync, review decisions, the only Mac that sends
+      reminders); this Mac is for development. Shared editing from both Macs was set
+      aside: it needs an always-on hosted database, and it had to be free and work with
+      this Mac off. Plan: [DESKTOP_APP.md](DESKTOP_APP.md) section 12.
+  - [x] `make update` (`scripts/update_tracker.sh`): pull, reinstall, rebuild and install
+        the app, update the rules, check the config.
+  - [x] `invoice-tracking home update-rules`: new default rules into the home, with backups.
+  - [ ] Set up the other Mac (DESKTOP_APP.md 12.3), move the data across, and stop the
+        launchd job here.
+  - [ ] One release end to end with `make update` (12.4).
 - [ ] **Families who pay by cash.** Their invoices may not be emailed, so the email
       checks would send false "not sent" reminders. Mark cash families (config list or
       a TutorBird field), decide how their invoices are checked (skip, use TutorBird's
@@ -422,6 +485,18 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       invoice per student per month covers all of them, so a missing second invoice
       isn't flagged. Match the k-th due date to the k-th attachment: code and tests are
       commented out (search `SEVERAL-DUE-DATES`).
+- [ ] **TODO: students on vacation** (requested Dec 2026). A student taking a break
+      (e.g. a summer or holiday pause) gets no invoice for those months, but the
+      tracker still expects one, so it shows them as overdue and would remind about
+      them. Add a way to mark a pause, from a start date to an end date, and skip any
+      due date inside it.
+      - Decide where the pause is recorded: per student in the data home's config
+        (e.g. `pauses:` in `invoice_schedules.yaml`), a TutorBird status such as "On
+        Hold" if one exists, or a button on the dashboard.
+      - Decide whether a due date that falls inside the pause but bills a month before
+        it (e.g. due 1 Jul for June, pause from 1 Jul) is still expected.
+      - Show paused students as "on break" on the Invoices tab instead of overdue, and
+        send no reminders for them.
 - [ ] **Student status history.** With no start/inactive dates, past months are judged
       by today's Status: a student who leaves drops their past months too, and a new or
       returning student is expected for months before they started (false "not sent"
@@ -433,7 +508,8 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
 ### Already done
 
 These parts are implemented and tested:
-- the Zapier bridge (`bridges/zapier_tables/read.mjs`), reading credentials from `.env`;
+- the Zapier bridge (`bridges/zapier_tables/read.mjs`), reading credentials from the
+  data home's `.env`;
 - expanding schedules into due dates (`scheduled_dates`: monthly, weekly, every *n*
   weeks, never before the anchor);
 - a household's due dates, active students only (`family_due_dates`);
@@ -476,4 +552,8 @@ These parts are implemented and tested:
 - billing-month helpers (`billing_month_for`, `due_by_billing_month`);
 - model validation;
 - the database schema;
-- reminder dry-run, deduplication and logging (`ReminderDispatcher`).
+- reminder dry-run, deduplication and logging (`ReminderDispatcher`);
+- the data home (`home_dir`, `seed_home`, `invoice-tracking home show` and
+  `home migrate`), with every path resolved against it;
+- the desktop app (`invoice_tracking.desktop`: window, server process, self-test) and
+  its build (`make app`).

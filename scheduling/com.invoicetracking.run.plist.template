@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   launchd job: run `invoice-tracking run` (sync -> reconcile -> remind) every 5 days.
-  Installed by `make install-schedule`, which replaces {{CLI}} and {{REPO}}.
+  Installed by `make install-schedule`, which replaces {{CLI}}, {{REPO}} and {{LOGS}}
+  ({{LOGS}} = ~/Library/Logs/Diverse-learners/Invoice Tracker).
   StartInterval 432000 s = 5 days. If the Mac is asleep at that moment, launchd
   runs the job when it wakes.
   Calendar access: grant Full Calendar Access to the Python binary in
   {{REPO}}/.venv the first time macOS asks (System Settings -> Privacy & Security -> Calendars).
-  Reminders stay in dry run unless INVOICE_TRACKING_DRY_RUN=false is set in {{REPO}}/.env.
+  Reminders stay in dry run unless INVOICE_TRACKING_DRY_RUN=false is set in the data
+  home's .env (~/Library/Application Support/Diverse-learners/Invoice Tracker/.env).
+  The working directory stays the repo because the Node Zapier bridge lives there; the
+  data home doesn't depend on it.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -30,8 +34,8 @@
     <false/>
 
     <key>StandardOutPath</key>
-    <string>{{REPO}}/logs/run.out.log</string>
+    <string>{{LOGS}}/run.out.log</string>
     <key>StandardErrorPath</key>
-    <string>{{REPO}}/logs/run.err.log</string>
+    <string>{{LOGS}}/run.err.log</string>
 </dict>
 </plist>

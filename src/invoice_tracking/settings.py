@@ -3,7 +3,14 @@
 Two kinds of configuration, both loaded and validated here:
 
 1. **Environment / secrets** (``Settings``): read from environment variables
-   prefixed ``INVOICE_TRACKING_`` and from ``.env`` (gitignored; see ``.env.example``).
+   prefixed ``INVOICE_TRACKING_`` and from ``<home>/.env`` (see ``.env.example``).
+
+All data lives in one **home** folder (``home_dir()``, docs/DESKTOP_APP.md section 4):
+``~/Library/Application Support/Diverse-learners/Invoice Tracker`` unless
+``INVOICE_TRACKING_HOME`` says otherwise. Relative paths in ``Settings`` (database,
+config folder, Gmail files) resolve against it, so every program (CLI, launchd job,
+desktop app) finds the same files whatever folder it starts in. An absolute path, or an
+environment variable holding one, is used as written.
 2. **Business rules** (YAML under ``config/``):
    - ``rules.yaml``: lateness rules (``LatenessRules``)
    - ``matching_rules.yaml``: fuzzy-matching rules (``MatchingRules``)
@@ -15,13 +22,15 @@ No other module reads environment variables or config files directly.
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from invoice_tracking.domain.enums import BillingMonth, PayPeriodKind, Source
@@ -34,12 +43,18 @@ __all__ = [
     "ConfigError",
     "LatenessRules",
     "Settings",
+    "default_config_dir",
     "get_settings",
+    "home_dir",
     "load_config",
     "load_invoice_schedules",
     "load_matching_rules",
     "load_rules",
     "load_staff_roster",
+    "logs_dir",
+    "seed_home",
+    "unmigrated_files",
+    "unmigrated_message",
 ]
 
 STAFF_SOURCE_ID = "config/staff.yaml"
@@ -49,15 +64,50 @@ class ConfigError(RuntimeError):
     """A configuration file is missing or invalid. The message says how to fix it."""
 
 
+# --------------------------------------------------------------------------- home
+
+#: Where the data lives unless ``INVOICE_TRACKING_HOME`` is set (decided Dec 2026).
+_ORG_FOLDER = "Diverse-learners"
+_APP_FOLDER = "Invoice Tracker"
+#: The repository root (``src/invoice_tracking/settings.py`` -> repo). Code, not data.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def default_home_dir() -> Path:
+    """The data home when ``INVOICE_TRACKING_HOME`` isn't set."""
+    return Path.home() / "Library" / "Application Support" / _ORG_FOLDER / _APP_FOLDER
+
+
+def home_dir() -> Path:
+    """The one folder holding the database, config, ``.env`` and secrets."""
+    override = os.environ.get("INVOICE_TRACKING_HOME")
+    if override:
+        return Path(override).expanduser()
+    return default_home_dir()
+
+
+def logs_dir() -> Path:
+    """Where the desktop app and the launchd job write their logs."""
+    return Path.home() / "Library" / "Logs" / _ORG_FOLDER / _APP_FOLDER
+
+
+def _in(base: Path, path: Path) -> Path:
+    path = path.expanduser()
+    return path if path.is_absolute() else base / path
+
+
 # --------------------------------------------------------------------------- environment
 
 
 class Settings(BaseSettings):
-    """Environment-driven settings. Secrets are ``SecretStr`` so they never print."""
+    """Environment-driven settings. Secrets are ``SecretStr`` so they never print.
+
+    ``get_settings()`` reads ``.env`` from the home only; tests pass ``_env_file=None``.
+    """
 
     model_config = SettingsConfigDict(
         env_prefix="INVOICE_TRACKING_",
-        env_file=".env",
+        env_file=None,
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -88,11 +138,83 @@ class Settings(BaseSettings):
     # macOS Calendar via EventKit (docs/adr/0009).
     calendar_names: list[str] = Field(default_factory=lambda: ["Personal"])
 
+    @model_validator(mode="after")
+    def _resolve_paths(self) -> Self:
+        """Data paths resolve against the home; the Zapier bridge (code) against the
+        repository. Absolute paths are kept as written."""
+        home = home_dir()
+        self.db_path = _in(home, self.db_path)
+        self.config_dir = _in(home, self.config_dir)
+        self.gmail_client_secrets = _in(home, self.gmail_client_secrets)
+        self.gmail_token = _in(home, self.gmail_token)
+        self.zapier_bridge_dir = _in(REPO_ROOT, self.zapier_bridge_dir)
+        return self
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Process-wide settings, read once. Tests should build ``Settings`` explicitly."""
-    return Settings()
+    """Process-wide settings, read once (``.env`` from the home only). Tests should
+    build ``Settings`` explicitly."""
+    return Settings(_env_file=home_dir() / ".env")
+
+
+#: Folders created in a new home.
+HOME_FOLDERS = ("data", "config", "secrets", "run")
+#: Default config copied into a new home: ``(file in the defaults folder, name in the home)``.
+#: The personal files start from their fictional examples.
+DEFAULT_CONFIG_FILES = (
+    ("rules.yaml", "rules.yaml"),
+    ("matching_rules.yaml", "matching_rules.yaml"),
+    ("invoice_schedules.example.yaml", "invoice_schedules.yaml"),
+    ("staff.example.yaml", "staff.yaml"),
+)
+
+
+def default_config_dir() -> Path:
+    """The default config files ``seed_home`` copies: the repository's ``config/``
+    (the desktop app passes its bundled copy instead)."""
+    return REPO_ROOT / "config"
+
+
+def seed_home(home: Path, defaults_dir: Path) -> list[Path]:
+    """Prepare ``home`` for a first launch: create its folders and copy the default
+    config files from ``defaults_dir`` (the repo's ``config/`` in development, a bundled
+    copy in the desktop app). A file that already exists is **never** overwritten.
+    Returns the files it created."""
+    for folder in HOME_FOLDERS:
+        (home / folder).mkdir(parents=True, exist_ok=True)
+    created = []
+    for source, name in DEFAULT_CONFIG_FILES:
+        target = home / "config" / name
+        if not target.exists():
+            shutil.copyfile(defaults_dir / source, target)
+            created.append(target)
+    return created
+
+
+#: Where the data lived before the home (relative to the folder a command starts in).
+_OLD_LAYOUT = (Path("data") / "invoice_tracking.db", Path(".env"))
+
+
+def unmigrated_files(start_dir: Path, settings: Settings) -> list[Path]:
+    """Files from the old project-folder layout that haven't moved to the home yet:
+    the old database or ``.env`` exists in ``start_dir`` while the home has no
+    database. Commands stop on these instead of silently starting a second, empty
+    database (docs/DESKTOP_APP.md section 4)."""
+    if settings.db_path.exists():
+        return []
+    return [start_dir / p for p in _OLD_LAYOUT if (start_dir / p).exists()]
+
+
+def unmigrated_message(files: list[Path]) -> str:
+    """What to tell the user when ``unmigrated_files`` finds something."""
+    found = ", ".join(str(f) for f in files)
+    return (
+        f"Your data is still in the project folder ({found}), but the tracker now keeps "
+        f"it in {home_dir()}. Move it with `invoice-tracking home migrate` (it copies; "
+        "the originals stay). Until then, set INVOICE_TRACKING_HOME to the project "
+        "folder to keep using the old files."
+    )
 
 
 # --------------------------------------------------------------------------- lateness rules

@@ -86,6 +86,7 @@ switching to CSV, Google Sheets or a future API changes nothing downstream.
 ### Prerequisites
 
 - macOS (Calendar access uses EventKit)
+- Apple's Command Line Tools, for `make` and the app build: `xcode-select --install`
 - Python 3.11+
 - Node.js 20+, only for the Zapier Tables bridge: `brew install node`
 - A free Zapier account, a Google Cloud project (for Gmail API OAuth), and TutorBird admin access
@@ -95,21 +96,42 @@ switching to CSV, Google Sheets or a future API changes nothing downstream.
 ```bash
 make install          # creates .venv and installs the package with every extra + dev tools
 make precommit-install
-cp .env.example .env  # then fill it in, see below
-cp config/staff.example.yaml config/staff.yaml
-cp config/invoice_schedules.example.yaml config/invoice_schedules.yaml
-make init-db
-make config-check
+make init-db          # first run: creates the data home with default config
+cp .env.example "$HOME/Library/Application Support/Diverse-learners/Invoice Tracker/.env"
+make config-check     # then fill in .env and the personal config files, see below
 ```
 
-`config/staff.yaml` and `config/invoice_schedules.yaml` hold real names and are gitignored.
+### Where the data lives
+
+Everything personal lives in one **data home**, outside the project folder:
+`~/Library/Application Support/Diverse-learners/Invoice Tracker/` (`data/` database,
+`config/`, `secrets/`, `.env`). The CLI, the launchd job and the desktop app all use it,
+whatever folder they start in (docs/DESKTOP_APP.md section 4). `INVOICE_TRACKING_HOME`
+points somewhere else instead; an absolute path in `.env` is used as written.
+
+| Command | What it does |
+|---|---|
+| `invoice-tracking home show` | Every path the tracker uses and whether it exists (no file contents). |
+| `invoice-tracking home migrate` | One-time: copies `data/`, `config/`, `secrets/` and `.env` from the project folder into the home. Copies only; refuses if the home already has a database. |
+| `invoice-tracking home update-rules` | After a code update: replaces the home's `rules.yaml` and `matching_rules.yaml` with the project's defaults, backing up each one it changes to `config/backup/`. `--check` only lists what would change. |
+
+Until the data is moved, other commands stop with a message rather than start an empty
+second database. `config/staff.yaml` and `config/invoice_schedules.yaml` hold real names;
+a new home starts them from the fictional examples.
+
+**Updating the default rules:** the project's `config/rules.yaml` and
+`config/matching_rules.yaml` are only defaults. They're copied into the home once, when
+missing, and never overwritten, so the tracker reads `<home>/config/`. If an update changes
+the project's copies, run `invoice-tracking home update-rules` (it keeps a backup of each
+file it replaces), or delete the home's copy and the next command or app launch puts the
+new default back (docs/DESKTOP_APP.md section 4).
 
 ### Connect the data sources (one-time)
 
 1. **TutorBird → Zapier Tables.** In Zapier, create two Zaps: *TutorBird New Invoice*
    and *New Student*, each writing to its own Zapier Table (payments are not tracked). Then, in
    `bridges/zapier_tables/`, run `npm install` and `npx zapier-sdk create-client-credentials`.
-   Put the client ID and secret, plus the two table IDs, in `.env`. Invoices are
+   Put the client ID and secret, plus the two table IDs, in the home's `.env`. Invoices are
    tracked from when the Zap starts: there is no history backfill.
 2. **Gmail.** In Google Cloud Console, enable the Gmail API and create an OAuth client
    of type *Desktop app*. Save it as `secrets/gmail_client_secret.json`. Then run
@@ -131,9 +153,30 @@ make config-check
 | `invoice-tracking reconcile` | Compare schedules and pay periods with the evidence and store the findings |
 | `invoice-tracking remind [--live]` | Email the manager about overdue items. **Dry run unless `--live` or `INVOICE_TRACKING_DRY_RUN=false`** |
 | `invoice-tracking run [--live]` | `sync` → `reconcile` → `remind` |
-| `invoice-tracking dashboard` | Open the tracker at http://localhost:8501 |
+| `invoice-tracking dashboard` | Open the tracker in the browser at http://127.0.0.1:8501 |
+| `invoice-tracking desktop` | Open the tracker in its own window, from the source (no build) |
 
 Each command also has a `make` target (`make sync`, `make dashboard`, …). Run `make help` for the full list.
+
+### Desktop app (DL Tracker)
+
+The dashboard also comes as a Mac app, `Diverse Learners Tracking.app`, shown as
+**DL Tracker** in the Dock and menu bar. It opens in its own window with no Terminal or
+browser, and uses the same data home as the CLI.
+
+```bash
+make app     # builds dist/Diverse Learners Tracking.app and self-tests it
+```
+
+Drag the app from `dist/` into Applications, then into the Dock. To update, run `make app`
+again and replace the copy in Applications.
+
+**Two Macs.** Another Mac runs the real tracker for the business; this one is for
+development. Features go to GitHub, and on the other Mac `make update` pulls them,
+reinstalls, rebuilds and installs the app, and updates the default rules. Only that Mac
+sends reminders. Setup and routine: [docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 12. Logs are in
+`~/Library/Logs/Diverse-learners/Invoice Tracker/`. Building, updating and troubleshooting:
+[docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 0.
 
 ### Lateness rules
 
@@ -164,7 +207,8 @@ make install-schedule     # installs a LaunchAgent that runs `invoice-tracking r
 make uninstall-schedule
 ```
 
-The plist template is in [`scheduling/`](scheduling/). If the Mac is asleep when a run is due,
+The plist template is in [`scheduling/`](scheduling/). Its logs go to
+`~/Library/Logs/Diverse-learners/Invoice Tracker/`. If the Mac is asleep when a run is due,
 launchd runs it on wake. A run every 5 days means a missed invoice is flagged within at most
 5 days. Running more often never produces duplicate reminders.
 
@@ -230,12 +274,14 @@ config/            rules.yaml, matching_rules.yaml, *.example.yaml (real copies 
 docs/adr/          architecture decision records
 bridges/           Node bridge to Zapier Tables (Zapier SDK is TypeScript-only)
 scheduling/        launchd plist template (every 5 days)
+packaging/         PyInstaller spec and entry script for the desktop app
+scripts/           build_macos_app.sh (`make app`), update_tracker.sh (`make update`)
 src/invoice_tracking/
   settings.py      the only place config and env are read
   logging_config.py structured logging + PII redaction
   cli.py           Typer CLI and composition root
   domain/ ports/ connectors/ parsers/ matching/ storage/ services/ notifications/ dashboard/
+  desktop/         the desktop app: window, server process, self-test
 tests/             mirrors src/, plus fakes/ and fixtures/ (fictional)
-data/              local SQLite DB (gitignored)
-secrets/           OAuth client and tokens (gitignored)
+data/ secrets/     old locations (gitignored); real data lives in the data home
 ```

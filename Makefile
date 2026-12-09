@@ -9,9 +9,10 @@ REPO        := $(CURDIR)
 PLIST_NAME  := com.invoicetracking.run
 PLIST_SRC   := scheduling/$(PLIST_NAME).plist.template
 PLIST_DST   := $(HOME)/Library/LaunchAgents/$(PLIST_NAME).plist
+LOGS_DIR    := $(HOME)/Library/Logs/Diverse-learners/Invoice Tracker
 
 .PHONY: help venv install precommit-install lint format typecheck test cov check precommit \
-        init-db config-check sync reconcile remind run dashboard \
+        init-db config-check sync reconcile remind run dashboard desktop app update \
         bridge-install install-schedule uninstall-schedule clean
 
 help: ## Show this help
@@ -26,7 +27,7 @@ $(PY):
 venv: $(PY) ## Create the virtualenv
 
 install: $(PY) ## Install the package with all extras + dev tools (editable)
-	$(PY) -m pip install -e ".[dev,dashboard,gmail,calendar]"
+	$(PY) -m pip install -e ".[dev,dashboard,desktop,gmail,calendar]"
 
 precommit-install: ## Install git pre-commit hooks
 	$(BIN)/pre-commit install
@@ -76,15 +77,25 @@ remind: ## Reminders (dry run unless INVOICE_TRACKING_DRY_RUN=false)
 run: ## sync -> reconcile -> remind
 	$(CLI) run
 
-dashboard: ## Open the dashboard at http://localhost:8501
+dashboard: ## Open the dashboard at http://127.0.0.1:8501
 	$(CLI) dashboard
+
+desktop: ## Open the dashboard in its own window (from the source)
+	$(CLI) desktop
+
+app: ## Build dist/Diverse Learners Tracking.app (clean env, signed, self-tested)
+	scripts/build_macos_app.sh
+
+update: ## On the real tracker's Mac: pull, reinstall, rebuild and install the app, update rules
+	scripts/update_tracker.sh
 
 # ---------------------------------------------------------------- scheduling (macOS launchd)
 install-schedule: ## Install the LaunchAgent that runs `run` every 5 days
-	@mkdir -p $(HOME)/Library/LaunchAgents logs
-	sed -e 's#{{CLI}}#$(abspath $(CLI))#g' -e 's#{{REPO}}#$(REPO)#g' $(PLIST_SRC) > $(PLIST_DST)
+	@mkdir -p "$(HOME)/Library/LaunchAgents" "$(LOGS_DIR)"
+	sed -e 's#{{CLI}}#$(abspath $(CLI))#g' -e 's#{{REPO}}#$(REPO)#g' \
+		-e 's#{{LOGS}}#$(LOGS_DIR)#g' $(PLIST_SRC) > $(PLIST_DST)
 	launchctl bootstrap gui/$$(id -u) $(PLIST_DST)
-	@echo "Installed $(PLIST_DST). Logs: $(REPO)/logs/"
+	@echo "Installed $(PLIST_DST). Logs: $(LOGS_DIR)/"
 
 uninstall-schedule: ## Remove the LaunchAgent
 	-launchctl bootout gui/$$(id -u) $(PLIST_DST)
@@ -92,5 +103,5 @@ uninstall-schedule: ## Remove the LaunchAgent
 
 # ---------------------------------------------------------------- housekeeping
 clean: ## Remove caches and build artefacts (keeps .venv and data/)
-	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov build dist *.egg-info
+	rm -rf .venv-build .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov build dist *.egg-info
 	find . -name __pycache__ -type d -prune -not -path './.venv/*' -exec rm -rf {} +

@@ -62,6 +62,8 @@ def test_invoice_attachment_patterns_count_only_invoice_files(rules: MatchingRul
         ("Invoice to Jordan Sample_September.pdf", "Jordan Sample", 9, None),
         ("Invoice Jordan Sample_ August 2026.pdf", "Jordan Sample", 8, 2026),
         ("INVOICE TO ALEX_SEPT 2026.PDF", "ALEX", 9, 2026),
+        ("_Invoice to Alex_September 2026.pdf", "Alex", 9, 2026),  # stray leading "_"
+        (" - Invoice to Alex_July 2026.pdf", "Alex", 7, 2026),
     ],
 )
 def test_invoice_attachment_names_student_and_month(
@@ -108,6 +110,9 @@ def test_reply_subjects(rules: MatchingRules, subject: str, is_reply: bool) -> N
 
 
 def test_only_invoice_pdfs_are_invoices(rules: MatchingRules) -> None:
-    """Invoice detection is ``^invoice.*\\.pdf$`` alone; name patterns only read names."""
-    assert [r.pattern for r in rules.email.invoice_attachment_patterns] == [r"^invoice.*\.pdf$"]
+    """Invoice detection is ``^[\\s_-]*invoice.*\\.pdf$`` alone (stray spaces, underscores
+    or dashes before "invoice" allowed); name patterns only read names."""
+    assert [r.pattern for r in rules.email.invoice_attachment_patterns] == [
+        r"^[\s_-]*invoice.*\.pdf$"
+    ]
     assert rules.email.describe_invoice_attachment("My invoice to Alex_October 2026.pdf") is None

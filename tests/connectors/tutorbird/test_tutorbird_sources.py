@@ -294,3 +294,37 @@ def test_bad_amounts_name_the_field_but_not_the_value(tmp_path: Path, charges: A
     with pytest.raises(TutorBirdSourceError, match="New charges") as exc:
         list(source.fetch_invoices())
     assert str(charges) not in str(exc.value)
+
+
+def test_bridge_gets_the_zapier_credentials_in_its_environment(tmp_path: Path) -> None:
+    """The credentials come from the settings (the data home's .env), not from a .env
+    the bridge finds itself, and never go on the command line."""
+    seen: list[tuple[Sequence[str], Mapping[str, str]]] = []
+
+    def runner(args: Sequence[str], env: Mapping[str, str]) -> str:
+        seen.append((args, env))
+        return "[]"
+
+    ZapierTablesSource(
+        bridge_dir=tmp_path,
+        table_ids=ZapierTableIds("inv", "stu"),
+        client_id=SecretStr("fake-client-id"),
+        client_secret=SecretStr("fake-s3cr3t-value"),
+        runner=runner,
+    ).fetch_students()
+    args, env = seen[0]
+    assert env["INVOICE_TRACKING_ZAPIER_CLIENT_ID"] == "fake-client-id"
+    assert env["INVOICE_TRACKING_ZAPIER_CLIENT_SECRET"] == "fake-s3cr3t-value"  # noqa: S105
+    assert not any("s3cr3t" in a or "fake-client-id" in a for a in args)
+
+
+def test_missing_zapier_credentials_name_the_data_home_env(tmp_path: Path) -> None:
+    source = ZapierTablesSource(
+        bridge_dir=tmp_path,
+        table_ids=ZapierTableIds("inv", "stu"),
+        client_id=SecretStr(""),
+        client_secret=SecretStr("fake-s3cr3t-value"),
+        runner=lambda args, env: "[]",
+    )
+    with pytest.raises(TutorBirdSourceError, match=r"data home's \.env"):
+        list(source.fetch_students())

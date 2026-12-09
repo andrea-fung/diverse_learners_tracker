@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import date
 from html import escape
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -39,7 +40,13 @@ from invoice_tracking.services.review import (
     resolve_unknown_recipient,
     resolve_which_student,
 )
-from invoice_tracking.settings import get_settings, load_config, load_rules
+from invoice_tracking.settings import (
+    get_settings,
+    load_config,
+    load_rules,
+    unmigrated_files,
+    unmigrated_message,
+)
 from invoice_tracking.storage.db import (
     SCHEMA_VERSION,
     current_schema_version,
@@ -708,6 +715,9 @@ def main() -> None:
     st.markdown(_theme_css(), unsafe_allow_html=True)
     if warning := st.session_state.pop("reconcile_warning", None):
         st.warning(warning)
+    if unmigrated := unmigrated_files(Path.cwd(), get_settings()):
+        st.error(unmigrated_message(unmigrated))  # never show an empty second database
+        st.stop()
     data = _load()
     if data.is_placeholder:
         st.info(

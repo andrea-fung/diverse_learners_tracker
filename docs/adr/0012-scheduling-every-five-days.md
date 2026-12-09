@@ -17,13 +17,16 @@ going out on the first run after a student's scheduled send date.
 - Lateness rules depend only on dates (0006), and reminders are deduplicated (0007), so
   the cadence affects *how soon* a reminder arrives (within 5 days of the missed date),
   never *whether* it does or how many times.
-- Logs go to `logs/` (gitignored).
+- Logs go to `logs/` (gitignored). *Updated Dec 2026:* now
+  `~/Library/Logs/Diverse-learners/Invoice Tracker/`, with the desktop app's logs
+  (docs/DESKTOP_APP.md).
 
 ## Consequences
 
 - No always-on process.
 - The venv's Python binary may need its own Full Calendar Access grant (0009).
-- Reminders stay in dry run until `INVOICE_TRACKING_DRY_RUN=false` is set in `.env`.
+- Reminders stay in dry run until `INVOICE_TRACKING_DRY_RUN=false` is set in `.env`
+  (the data home's, since Dec 2026).
 
 ## Alternatives considered
 

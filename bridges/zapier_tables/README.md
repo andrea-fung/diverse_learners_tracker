@@ -21,10 +21,12 @@ package; `@zapier/zapier-sdk` has no command-line tool. Always use the full scop
 with `npx`: a bare `npx zapier-sdk` would download whatever the unscoped `zapier-sdk`
 package is instead.
 
-Put the resulting client ID and secret in the repo's `.env` as
+Put the resulting client ID and secret in the data home's `.env`
+(`~/Library/Application Support/Diverse-learners/Invoice Tracker/.env`) as
 `INVOICE_TRACKING_ZAPIER_CLIENT_ID` / `INVOICE_TRACKING_ZAPIER_CLIENT_SECRET`, along with
-the two table IDs (`INVOICE_TRACKING_ZAPIER_TABLE_*`). `read.mjs` loads that `.env`
-file itself (Node 20.12+), so the same file works on any computer you copy the repo to.
+the two table IDs (`INVOICE_TRACKING_ZAPIER_TABLE_*`). `invoice-tracking` reads that file
+and passes the client ID and secret to `read.mjs` in its environment. The bridge doesn't
+read any `.env` itself (since Dec 2026, when the data moved to the data home).
 
 ## Zaps to create (free plan, 2 steps each)
 
@@ -58,7 +60,8 @@ Payments are not tracked, so there is no payments Table (decided Dec 2026).
 ## Contract
 
 `node read.mjs --table <ID>` prints a JSON array of `{ "id", "data" }` records on stdout.
-Credentials come from the repo's `.env` (never from arguments). See `tests/fixtures/zapier_tables/` for the
+Credentials come from the environment (never from arguments); `invoice-tracking` sets
+them. To run it by hand, set both variables in the shell first. See `tests/fixtures/zapier_tables/` for the
 expected shape (illustrative until confirmed against real Tables).
 
 ## Version pin
