@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from datetime import date
 from typing import Protocol, runtime_checkable
 
-from invoice_tracking.domain.models import Invoice, Student
+from invoice_tracking.domain.models import Attendance, Invoice, Student
 
 
 @runtime_checkable
@@ -36,4 +36,8 @@ class TutorBirdSource(Protocol):
 
     def fetch_invoices(self, since: date | None = None) -> Iterable[Invoice]:
         """Invoices issued on or after ``since`` (all, if ``None``)."""
+        ...
+
+    def fetch_attendance(self) -> Iterable[Attendance]:
+        """Each student's attendance per lesson (empty if the source has none)."""
         ...

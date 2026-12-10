@@ -5,8 +5,16 @@ It answers two questions and nags the manager when the answer is "no":
 
 1. **Has each student's invoice been sent on schedule?** It checks TutorBird invoices
    against the manager's sent Gmail and a per-student schedule.
-2. **Has each staff member been paid for the pay period?** It checks the manager's
-   macOS Calendar notes, such as "paid Casey", against a fixed pay period.
+2. **Has each staff member been paid for the lessons they taught?** Beem e-transfer
+   confirmations in the manager's Gmail, against what each person's lessons are worth
+   (from the macOS Calendar, × their hourly wage), as a running balance with the unpaid
+   lessons on the dashboard's Staff payments tab ([docs/PAYMENTS.md](docs/PAYMENTS.md)
+   section 5).
+
+Also in the same document: **family payments**. Families' Interac e-transfers are
+stored with the family that paid (unknown payers are asked in the Review queue) and pay
+their TutorBird invoices by amount, oldest first; a sent month that's paid is green
+(PAID) on the Invoices tab. Cash and cheque, marked by hand, are still to come.
 
 Results show on a local dashboard. Reminder emails go to the manager only.
 
@@ -39,7 +47,7 @@ flowchart LR
 
     subgraph core["services + parsers + matching (depend on ports only)"]
         SYNC[sync]
-        P[EmailInvoiceParser<br/>CalendarPaymentParser]
+        P[EmailInvoiceParser<br/>lesson rules]
         M[FuzzyMatcher<br/>confidence + source text]
         REC[reconcile]
         REM[remind<br/>dry-run · dedupe · log]
@@ -72,8 +80,8 @@ Why it's built this way: see the decision records in [`docs/adr/`](docs/adr/).
 ### TutorBird has no API
 
 TutorBird offers **no public API and no MCP server** (checked 2026-11). Data comes out
-through its official Zapier integration. Free-plan Zaps write *New Invoice*, *Payment
-Added* and *New Student* events into **Zapier Tables**, which don't count as tasks. A
+through its official Zapier integration. Free-plan Zaps write *New Invoice* and *New
+Student* events into **Zapier Tables**, which don't count as tasks. A
 small Node script ([`bridges/zapier_tables/`](bridges/zapier_tables/)) reads them with
 the official Zapier SDK. Everything sits behind the `TutorBirdSource` interface, so
 switching to CSV, Google Sheets or a future API changes nothing downstream.
@@ -129,7 +137,8 @@ new default back (docs/DESKTOP_APP.md section 4).
 ### Connect the data sources (one-time)
 
 1. **TutorBird → Zapier Tables.** In Zapier, create two Zaps: *TutorBird New Invoice*
-   and *New Student*, each writing to its own Zapier Table (payments are not tracked). Then, in
+   and *New Student*, each writing to its own Zapier Table (no payments Zap: payments
+   come from e-transfer emails, [docs/PAYMENTS.md](docs/PAYMENTS.md)). Then, in
    `bridges/zapier_tables/`, run `npm install` and `npx zapier-sdk create-client-credentials`.
    Put the client ID and secret, plus the two table IDs, in the home's `.env`. Invoices are
    tracked from when the Zap starts: there is no history backfill.
@@ -137,9 +146,13 @@ new default back (docs/DESKTOP_APP.md section 4).
    of type *Desktop app*. Save it as `secrets/gmail_client_secret.json`. Then run
    `invoice-tracking auth gmail` (read sent mail + send email to yourself, one token), then
    `invoice-tracking auth test-email` to check sending.
-3. **Calendar.** The first `sync` triggers a macOS prompt. Grant **Full Calendar Access**
-   in System Settings → Privacy & Security → Calendars to the app running Python (Terminal,
-   VS Code, …). Set `INVOICE_TRACKING_CALENDAR_NAMES` to the calendar(s) that hold the "paid" notes.
+3. **Calendar** (the TutorBird lessons, [docs/PAYMENTS.md](docs/PAYMENTS.md) section 5.3).
+   Add the Google account in System Settings → Internet Accounts (Calendars on), tick the
+   lessons calendar in the Calendar app, and set `INVOICE_TRACKING_CALENDAR_NAMES` to its
+   name (empty: the sync skips the calendar). Put the owner's name in `staff.yaml`
+   (`owner_names`). Then run `invoice-tracking lessons --days 30` **in Terminal.app** and
+   allow **Full Calendar Access** when macOS asks: access goes to the app running the
+   command, and VS Code's terminal can't ask for it.
 
 ---
 
@@ -149,7 +162,9 @@ new default back (docs/DESKTOP_APP.md section 4).
 |---|---|
 | `invoice-tracking init-db` | Create or upgrade the SQLite schema (idempotent) |
 | `invoice-tracking config-check` | Validate `.env` and every file in `config/` |
-| `invoice-tracking sync` | Pull TutorBird, sent Gmail and Calendar notes into the store. Safe to re-run |
+| `invoice-tracking sync` | Pull TutorBird, sent Gmail, the calendar's lessons and the e-transfer emails (staff and family) into the store. Safe to re-run |
+| `invoice-tracking families` | List each family's TutorBird family IDs, parent and students, marking cash/cheque families (to fill in `config/payment_method.yaml`; names people, so run it on your own Mac) |
+| `invoice-tracking lessons [--days N] [--show-unknown]` | Read the lessons calendar and show each staff member's lessons and hours (saves nothing; run in Terminal) |
 | `invoice-tracking reconcile` | Compare schedules and pay periods with the evidence and store the findings |
 | `invoice-tracking remind [--live]` | Email the manager about overdue items. **Dry run unless `--live` or `INVOICE_TRACKING_DRY_RUN=false`** |
 | `invoice-tracking run [--live]` | `sync` → `reconcile` → `remind` |
@@ -174,9 +189,10 @@ again and replace the copy in Applications.
 **Two Macs.** Another Mac runs the real tracker for the business; this one is for
 development. Features go to GitHub, and on the other Mac `make update` pulls them,
 reinstalls, rebuilds and installs the app, and updates the default rules. Only that Mac
-sends reminders. Setup and routine: [docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 12. Logs are in
-`~/Library/Logs/Diverse-learners/Invoice Tracker/`. Building, updating and troubleshooting:
-[docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 0.
+sends reminders. Setup and routine: [docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 12.
+
+Logs are in `~/Library/Logs/Diverse-learners/Invoice Tracker/`. Building, updating and
+troubleshooting: [docs/DESKTOP_APP.md](docs/DESKTOP_APP.md) section 0.
 
 ### Lateness rules
 
@@ -194,9 +210,24 @@ All rules live in configuration, not code:
   to two siblings: 4); a short email is flagged on the dashboard. A due date with no
   matching invoice is **overdue**, and the reminder (on the first run after it) names the
   student, or the family and how many invoices are missing.
-- **Staff** (`config/rules.yaml`): pay periods are monthly or semi-monthly (1st–15th and 16th–month end). A staff member is
-  **overdue** if no "paid" calendar note matched to them exists by *period end +
-  `due_days_after_period_end`*.
+- **Window** (`config/rules.yaml`, `reconciliation`): reconcile checks due dates from the
+  last `lookback_days` (184: always 6 monthly due dates), never before `start_on`
+  (1 Sep 2026, the first due date after the tracker's emails start). A due date older
+  than that drops out of the dashboard and the reminders, sent or not. The first sync on
+  a new database reads Gmail just as far back.
+- **Lessons** (`config/rules.yaml`, `invoices.lessons_from`): from September 2026, a
+  student is only expected to get an invoice for a month they had a billable lesson in
+  the synced calendar: taught, or `(Absent)` without notice given. A month with no lessons at all in the
+  calendar falls back to the schedule.
+- **Dashboard** (`config/rules.yaml`, `dashboard.matrix_months`): the Invoices matrix
+  shows the latest 6 invoice months; it fills up to 6, then the oldest drops off.
+  `dashboard.first_month` (2026-09-01) hides earlier invoice months from the whole
+  dashboard (matrix, table and tiles); reconcile and reminders still cover them.
+- **Staff** (`config/rules.yaml`, `staff_payments`): a running balance per staff member,
+  no pay periods (decided 10 Dec 2026). Each lesson adds minutes × `hourly_wage` (from
+  `staff.yaml`); Beem e-transfers pay off the oldest lessons first; extra is credit; a
+  balance within `amount_tolerance` counts as paid up. No due dates or staff reminders. The e-transfer search and
+  subject patterns are in `config/matching_rules.yaml` (`payments`).
 - **Fuzzy matching** (`config/matching_rules.yaml`): the text patterns and the
   accept/review thresholds.
 
@@ -252,14 +283,16 @@ fictional fixtures in `tests/fixtures/`. Services are tested only against fakes.
 
 Each step builds on the one before. Every step's stubs are marked `TODO(task: <name>)`.
 
-1. **storage + schedules**: `SqliteRepository` upserts and reads, `scheduled_dates`, `pay_periods`.
+1. **storage + schedules**: `SqliteRepository` upserts and reads, `scheduled_dates`.
    Everything else writes to or reads from these.
 2. **tutorbird**: the Node bridge, `ZapierTablesSource`, and
    the TutorBird part of `SyncService`. After this, invoices land in the store.
 3. **email**: `GmailReader`, `FuzzyMatcher.match_name`, `EmailInvoiceParser`. Provides
    "invoice sent" evidence.
-4. **calendar**: `EventKitCalendarSource`, `CalendarPaymentParser`. Provides "staff paid"
-   evidence, the only record of staff payments.
+4. **calendar**: `EventKitCalendarSource` and the lesson rules (`domain/lessons.py`).
+   Provides the lessons each staff member taught (built 9 Dec 2026). Staff
+   payments themselves come from Beem e-transfer emails (`parsers/payment_parser.py`,
+   built 9 Dec 2026, [docs/PAYMENTS.md](docs/PAYMENTS.md)).
 5. **reconciliation**: `classify_invoice` and `ReconciliationService`. Turns evidence into findings.
 6. **dashboard**: `load_dashboard_data`, review-queue actions. Lets you see and correct the findings.
 7. **reminders**: `requests_from_findings`, templates, `GmailSender`, then turn on launchd.

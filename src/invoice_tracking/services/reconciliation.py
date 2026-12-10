@@ -19,19 +19,17 @@ For each family (household) F, over the lookback window:
 0. Only **active** students count: ``Student.was_active_on(d)``. Start/inactive dates
    are normally blank, so the Status decides (Active counts, inactive doesn't).
 
-   TODO(feature: cash families): families who pay by cash. Their invoice may be handed
-   over in person or not emailed at all, so the email-based rules below would flag
-   every due date as OVERDUE and send false reminders. Later feature:
-   - mark a family as paying by cash: a list of family IDs in ``config/rules.yaml``
-     (e.g. ``invoices.cash_families``), or a TutorBird field if one exists (check the
-     students Table and the Zap);
-   - decide what "invoice sent" means for them: excluded from invoice checks; or
-     checked against TutorBird's own record (the invoices Table's ``Emailed`` flag or
-     ``Create date``) instead of Gmail; or confirmed by the manager on the dashboard;
-   - show them on the dashboard as "cash, not checked by email" rather than leaving
-     them out silently.
+   Families who pay by cash or cheque are checked like everyone else: their invoices
+   are still sent by email (decided Dec 2026). Only their payments differ
+   (docs/PAYMENTS.md sections 7 and 8).
 1. ``family_due_dates`` expands every active sibling's schedule and groups by date:
    ``{due date: students due}``.
+   **Only students who had a billable lesson** (``only_attended``, from
+   ``invoices.lessons_from``): a due date expects a student only if the synced calendar
+   has a lesson for them in the month it bills, taught or absent without notice (an
+   absence is billable unless TutorBird's attendance says "Absent, notice given"). A month the
+   calendar has no lessons for at all falls back to the schedule, so a calendar that
+   isn't synced never hides a missing invoice.
 2. **Per student first** (``match_student_invoices``). Each due date ``d`` bills for
    ``billing_month_for(d)`` (config ``invoices.billing_month``; "previous": due Nov 1
    bills October). Student ``s`` is resolved for ``d`` if an accepted
@@ -111,31 +109,69 @@ TODO(task: reconciliation): an unnamed multi-month email whose subject names no 
 is still credited only to the window it was sent in. Real samples (Nov 2026) all named
 the student and month, so this is expected to be rare.
 
-Staff: for each staff member and pay period, due = period_end +
-``due_days_after_period_end``. Status comes from accepted staff-payment evidence in
-``(period_end, ...]``, using the same on-time / late / overdue / not-yet-due logic.
+Staff (docs/PAYMENTS.md section 5, ``staff_balance``): a **running balance** per staff
+member, not pay periods (decided 10 Dec 2026). From ``reconciliation.start_on`` (all
+history if unset) to today:
+
+- **owed** = every lesson they taught (the lessons table, answered reviews included;
+  owner lessons don't count; an absent lesson counts unless its attendance says
+  "Absent, notice given": ``unbillable_absences``), each worth minutes charged x
+  ``hourly_wage``, rounded to the cent. Minutes charged are the lesson's length, unless
+  ``charged_minutes`` says otherwise (50 -> 60). No wage: owed is unknown.
+- **paid** = every accepted bank confirmation to them. Payments pay off the **oldest
+  unpaid lessons first**; what's left over is credit.
+- The balance is owed - paid, kept per week (Monday to Sunday): what each week's
+  lessons are worth and what's still unpaid. A balance within ``amount_tolerance`` of
+  zero counts as fully paid. There is no due date, no
+  overdue status and no staff reminder (decided 10 Dec 2026).
 
 The rules depend only on dates, never on how often the job runs.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
-from invoice_tracking.domain.enums import BillingMonth, InvoiceMatchLevel, InvoiceStatus
+from invoice_tracking.domain.enums import (
+    BillingMonth,
+    Confidence,
+    FamilyPaymentStatus,
+    InvoiceMatchLevel,
+    InvoiceStatus,
+)
 from invoice_tracking.domain.households import HouseholdIndex
+from invoice_tracking.domain.lessons import (
+    MonthlyAttendance,
+    attended_months,
+    counts_toward_pay,
+    unbillable_absences,
+)
 from invoice_tracking.domain.models import (
+    FamilyPayment,
+    FamilyPaymentFinding,
+    Invoice,
     InvoiceEmailCheck,
     InvoiceFinding,
     InvoiceSentEvent,
-    StaffPaymentFinding,
+    ParsedMatch,
+    ReviewItem,
+    Staff,
+    StaffBalance,
+    StaffPayment,
+    StaffWeek,
     Student,
+    StudentInvoiceSent,
 )
 from invoice_tracking.domain.schedules import InvoiceScheduleBook, scheduled_dates
 from invoice_tracking.ports import Clock, Repository
+from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
 from invoice_tracking.settings import LatenessRules
+
+#: A sent invoice, on time or late.
+_SENT = frozenset({InvoiceStatus.SENT_ON_TIME, InvoiceStatus.SENT_LATE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,8 +179,9 @@ class ReconciliationReport:
     """Findings from one reconcile run."""
 
     invoice_findings: tuple[InvoiceFinding, ...]
-    staff_findings: tuple[StaffPaymentFinding, ...]
+    staff_balances: tuple[StaffBalance, ...] = ()
     email_checks: tuple[InvoiceEmailCheck, ...] = ()
+    family_findings: tuple[FamilyPaymentFinding, ...] = ()
 
     @property
     def overdue_invoices(self) -> tuple[InvoiceFinding, ...]:
@@ -287,6 +324,30 @@ def family_due_dates(
             if student.was_active_on(day):
                 due.setdefault(day, []).append(student.student_id)
     return {day: tuple(sorted(ids)) for day, ids in sorted(due.items())}
+
+
+def only_attended(
+    due: Mapping[date, tuple[str, ...]],
+    attendance: MonthlyAttendance,
+    *,
+    billing_month: BillingMonth,
+    lessons_from: date | None,
+) -> dict[date, tuple[str, ...]]:
+    """Rule 1b: keep only the students who had a lesson (not marked absent) in the
+    month each due date bills. Months before ``lessons_from``, and months the calendar
+    has no lessons for at all (not synced, or a failed sync), keep everyone the
+    schedule expects. A due date left with nobody is dropped."""
+    if lessons_from is None:
+        return dict(due)
+    first = lessons_from.replace(day=1)
+    kept: dict[date, tuple[str, ...]] = {}
+    for day, ids in due.items():
+        month = billing_month_for(day, billing_month)
+        if month >= first and month in attendance.covered:
+            ids = tuple(s for s in ids if (s, month) in attendance.attended)
+        if ids:
+            kept[day] = ids
+    return kept
 
 
 def match_student_invoices(
@@ -498,10 +559,219 @@ def count_family_invoices(
     return findings
 
 
+def owed_cents(minutes: int, wage: Decimal) -> int:
+    """``minutes`` at ``wage`` per hour, in cents, rounded half up."""
+    cents = Decimal(minutes) * wage * 100 / 60
+    return int(cents.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def staff_balance(
+    staff_id: str,
+    wage: Decimal | None,
+    lessons: Sequence[tuple[date, int]],
+    payments: Sequence[StaffPayment],
+    tolerance_cents: int,
+) -> StaffBalance | None:
+    """One staff member's running balance: ``lessons`` as ``(day taught, minutes)``,
+    ``payments`` theirs (accepted). Payments pay the oldest lessons first; the result
+    has each week's worth and what's still unpaid. None when there's nothing to show
+    (no lessons and no payments). See the module docstring, "Staff"."""
+    if not lessons and not payments:
+        return None
+    paid = sum(p.amount_cents for p in payments)
+    last_paid = max((p.paid_on for p in payments), default=None)
+    weeks: dict[date, list[int]] = {}  # Monday -> [minutes, owed, unpaid]
+    left = paid
+    for day, m in sorted(lessons):
+        week = weeks.setdefault(day - timedelta(days=day.weekday()), [0, 0, 0])
+        week[0] += m
+        if wage is not None:
+            cents = owed_cents(m, wage)
+            used = min(left, cents)
+            left -= used
+            week[1] += cents
+            week[2] += cents - used
+    owed = sum(w[1] for w in weeks.values()) if wage is not None else None
+    settled = owed is not None and owed - paid <= tolerance_cents  # within rounding
+    return StaffBalance(
+        staff_id=staff_id,
+        minutes=sum(w[0] for w in weeks.values()),
+        owed_cents=owed,
+        paid_cents=paid,
+        last_paid_on=last_paid,
+        weeks=tuple(
+            StaffWeek(
+                week_start=monday,
+                minutes=m,
+                owed_cents=cents if wage is not None else None,
+                unpaid_cents=0 if settled else unpaid,
+            )
+            for monday, (m, cents, unpaid) in sorted(weeks.items())
+        ),
+    )
+
+
+@dataclass(slots=True)
+class _Unspent:
+    """What's left of one payment while it's shared out."""
+
+    paid_on: date
+    cents: int
+
+
+@dataclass(slots=True)
+class _MonthTotals:
+    """One billing month's invoices while payments are shared out."""
+
+    invoices: int = 0
+    invoiced: int = 0
+    paid: int = 0
+    covered: bool = True
+    dates: set[date] = field(default_factory=set)
+
+
+def first_invoice_due(month: date, mode: BillingMonth) -> date:
+    """When the invoice for billing ``month`` is due to go out: the inverse of
+    ``billing_month_for`` (``previous``: the 1st of the next month; ``same``: the 1st)."""
+    if mode is BillingMonth.SAME:
+        return month
+    return date(month.year + month.month // 12, month.month % 12 + 1, 1)
+
+
+def invoice_billing_month(invoice: Invoice, mode: BillingMonth) -> date:
+    """The month a TutorBird invoice bills: its "Start date"'s month, else from its due
+    date (``invoices.billing_month``), else from its create date the same way."""
+    if invoice.period_start is not None:
+        return invoice.period_start.replace(day=1)
+    return billing_month_for(invoice.due_on or invoice.issued_on, mode)
+
+
+def family_pay_findings(
+    family_id: str,
+    invoices: Sequence[Invoice],
+    payments: Sequence[FamilyPayment],
+    *,
+    billing_month: BillingMonth,
+    tolerance_cents: int,
+    early_days: int = 0,
+    first_emailed: Mapping[date, date] | None = None,
+) -> list[FamilyPaymentFinding]:
+    """One household's findings, one per billing month with an invoice
+    (docs/PAYMENTS.md section 6.3).
+
+    ``payments`` (theirs, accepted) pay ``invoices`` (theirs, not void) oldest billing
+    month first, by amount: an invoice is paid once its amount is covered to within
+    ``tolerance_cents``; a payment can pay several. A month is PAID when all its
+    invoices are, PARTLY_PAID when something went to it, else UNPAID. What's left after
+    the newest month is credit, shown there.
+
+    Payments dated before the family's first tracked month was invoiced are ignored:
+    they paid bills from before the tracker's data (TutorBird invoices exist only from
+    when the invoices Zap started). "Invoiced" is the day that month's invoice was
+    emailed (``first_emailed``: billing month -> earliest send date of the household's
+    invoice emails for it), since families pay on or after the email, often for
+    several older months at once; counting from the due date spent a late payment for
+    older months on the tracked ones (checked on real data, 9 Dec 2026). With no email
+    found for that month, it's the month's due date (``first_invoice_due``: the 1st of
+    the next month with ``billing_month: previous``) minus ``early_days``. Never the
+    Zapier "Create date", which can be weeks late.
+    """
+    if not invoices:
+        return []
+    ordered = sorted(
+        invoices, key=lambda i: (invoice_billing_month(i, billing_month), i.issued_on, i.invoice_id)
+    )
+    first_month = invoice_billing_month(ordered[0], billing_month)
+    emailed = (first_emailed or {}).get(first_month)
+    counts_from = (
+        emailed
+        if emailed is not None
+        else first_invoice_due(first_month, billing_month) - timedelta(days=early_days)
+    )
+    queue = [
+        _Unspent(p.paid_on, p.amount_cents)
+        for p in sorted(payments, key=lambda p: (p.paid_on, p.email_message_id))
+        if p.paid_on >= counts_from
+    ]
+    months: dict[date, _MonthTotals] = {}
+    for invoice in ordered:
+        month = months.setdefault(invoice_billing_month(invoice, billing_month), _MonthTotals())
+        owed = invoice.amount_cents
+        paid = 0
+        for entry in queue:
+            if owed - paid <= tolerance_cents:
+                break
+            if entry.cents <= 0:
+                continue
+            used = min(entry.cents, owed - paid)
+            entry.cents -= used
+            paid += used
+            month.dates.add(entry.paid_on)
+        month.invoices += 1
+        month.invoiced += owed
+        month.paid += paid
+        month.covered = month.covered and owed - paid <= tolerance_cents
+    credit = sum(entry.cents for entry in queue)
+    newest = max(months)
+    findings = []
+    for month_start, m in sorted(months.items()):
+        if m.covered:
+            status = FamilyPaymentStatus.PAID
+        elif m.paid > 0:
+            status = FamilyPaymentStatus.PARTLY_PAID
+        else:
+            status = FamilyPaymentStatus.UNPAID
+        findings.append(
+            FamilyPaymentFinding(
+                family_id=family_id,
+                billing_month=month_start,
+                invoices=m.invoices,
+                invoiced_cents=m.invoiced,
+                paid_cents=m.paid,
+                credit_cents=credit if month_start == newest else 0,
+                status=status,
+                paid_dates=tuple(sorted(m.dates)),
+            )
+        )
+    return findings
+
+
+def _first_emailed(
+    students: Sequence[Student],
+    named: Sequence[StudentInvoiceSent],
+    events_by_household: Mapping[str, Sequence[InvoiceSentEvent]],
+) -> dict[tuple[str, date], date]:
+    """(household, billing month) -> the earliest accepted invoice email for it: a named
+    attachment (its student's household) or a family email listing the month."""
+    index = HouseholdIndex.build(students)
+    household_of = {
+        s.student_id: h
+        for s in students
+        if s.family_id and (h := index.household_for_family(s.family_id)) is not None
+    }
+    first: dict[tuple[str, date], date] = {}
+
+    def note(household: str, month: date, sent_on: date) -> None:
+        key = (household, month)
+        if key not in first or sent_on < first[key]:
+            first[key] = sent_on
+
+    for item in named:
+        household = household_of.get(item.match.target_id or "")
+        if household is not None:
+            note(household, item.billing_month, item.sent_on)
+    for household, events in events_by_household.items():
+        for event in events:
+            for month in event.billing_months:
+                note(household, month, event.sent_on)
+    return first
+
+
 class ReconciliationService:
     """Computes findings from the store and saves them back.
 
-    Inputs: repository, lateness rules, invoice schedules and a clock.
+    Inputs: repository, lateness rules, invoice schedules, the staff roster from
+    ``staff.yaml`` (wages are kept only there) and a clock.
     Output: ``ReconciliationReport`` (also persisted via ``replace_findings``).
     """
 
@@ -512,32 +782,49 @@ class ReconciliationService:
         rules: LatenessRules,
         schedules: InvoiceScheduleBook,
         clock: Clock,
+        staff_roster: Sequence[Staff] = (),
+        cash_families: Sequence[str] = (),
     ) -> None:
         self._repo = repository
         self._rules = rules
         self._schedules = schedules
         self._clock = clock
+        self._staff_roster = staff_roster
+        self._cash_families = cash_families
 
     def run(self) -> ReconciliationReport:
         """Recompute every finding from the store and save them (``replace_findings``).
 
-        Window: due dates from ``today - lookback_days`` to today. Per household
+        Window: due dates from ``today - lookback_days`` (never before
+        ``reconciliation.start_on``) to today. Per household
         (docs/adr/0015): ``family_due_dates`` -> ``match_student_invoices`` ->
         ``count_family_invoices`` on what's left -> ``check_invoice_email`` for each of
         its invoice emails sent in the window. Only accepted evidence counts (confident,
         or accepted / reassigned in review). The result depends only on the store and
         today's date, so running it twice gives the same findings.
 
-        TODO(task: staff): staff findings are empty until ``pay_periods`` and the
-        calendar side are built; then compare pay periods with accepted
-        ``StaffPayment`` evidence (module docstring, "Staff").
+        Staff: ``_staff_balances`` (module docstring, "Staff").
         """
         today = self._clock.today()
-        start = today - timedelta(days=self._rules.reconciliation.lookback_days)
+        start = self._rules.reconciliation.window_start(today)
         invoice_rules = self._rules.invoices
 
         students = list(self._repo.list_students())
         households = HouseholdIndex.build(students).group(students)
+        attendance = attended_months(
+            self._repo.list_lessons(accepted_only=False),
+            students,
+            self._repo.list_attendance(),
+        )
+
+        def expected(due: Mapping[date, tuple[str, ...]]) -> dict[date, tuple[str, ...]]:
+            return only_attended(
+                due,
+                attendance,
+                billing_month=invoice_rules.billing_month,
+                lessons_from=invoice_rules.lessons_from,
+            )
+
         named = self._repo.list_student_invoices_sent()  # accepted only
         sent: dict[tuple[str, date], list[date]] = {}
         named_by_email: dict[str, list[tuple[str, date]]] = {}
@@ -556,7 +843,7 @@ class ReconciliationService:
         checks: list[InvoiceEmailCheck] = []
         for household, members in households.items():
             events = events_by_household.get(household, [])
-            due = family_due_dates(members, self._schedules, start, today)
+            due = expected(family_due_dates(members, self._schedules, start, today))
             student_findings, remaining = match_student_invoices(
                 household, due, sent, billing_month=invoice_rules.billing_month
             )
@@ -580,7 +867,7 @@ class ReconciliationService:
                     household,
                     event,
                     named_by_email.get(event.email_message_id, []),
-                    self._due_by_month(members, event.billing_months),
+                    self._due_by_month(members, event.billing_months, expected),
                 )
                 if check is not None:
                     checks.append(check)
@@ -588,10 +875,147 @@ class ReconciliationService:
         findings.sort(key=lambda f: (f.family_id, f.scheduled_on, f.level.value, f.subject_id))
         checks = _only_still_short(checks, findings, invoice_rules.billing_month)
         checks.sort(key=lambda c: (c.sent_on, c.email_message_id))
-        self._repo.replace_findings(findings, [], checks)
-        return ReconciliationReport(
-            invoice_findings=tuple(findings), staff_findings=(), email_checks=tuple(checks)
+        staff_balances = self._staff_balances(today)
+        index = HouseholdIndex.build(students)
+        family_findings = self._family_findings(
+            index, _first_emailed(students, named, events_by_household)
         )
+        self._repo.replace_findings(findings, staff_balances, checks, family_findings)
+        self._cash_payment_reviews(index, households, findings, family_findings)
+        return ReconciliationReport(
+            invoice_findings=tuple(findings),
+            staff_balances=tuple(staff_balances),
+            email_checks=tuple(checks),
+            family_findings=tuple(family_findings),
+        )
+
+    def _family_findings(
+        self, index: HouseholdIndex, first_emailed: Mapping[tuple[str, date], date]
+    ) -> list[FamilyPaymentFinding]:
+        """Every household's paid / unpaid months (``family_pay_findings``). Invoices of
+        a TutorBird family with no known student can't be placed and are left out.
+        ``first_emailed``: (household, billing month) -> first invoice email for it."""
+        invoices: dict[str, list[Invoice]] = {}
+        for invoice in self._repo.list_invoices():
+            household = index.household_for_family(invoice.family_id)
+            if household is not None and not invoice.void:
+                invoices.setdefault(household, []).append(invoice)
+        payments: dict[str, list[FamilyPayment]] = {}
+        for payment in self._repo.list_family_payments():  # accepted, families only
+            if payment.match.target_id is not None:
+                payments.setdefault(payment.match.target_id, []).append(payment)
+        rules = self._rules.invoices
+        return [
+            finding
+            for household in sorted(invoices)
+            for finding in family_pay_findings(
+                household,
+                invoices[household],
+                payments.get(household, []),
+                billing_month=rules.billing_month,
+                tolerance_cents=int(rules.payment_tolerance * 100),
+                early_days=rules.early_days,
+                first_emailed={
+                    month: sent_on
+                    for (owner, month), sent_on in first_emailed.items()
+                    if owner == household
+                },
+            )
+        ]
+
+    def _cash_payment_reviews(
+        self,
+        index: HouseholdIndex,
+        households: Mapping[str, Sequence[Student]],
+        findings: Sequence[InvoiceFinding],
+        family_findings: Sequence[FamilyPaymentFinding],
+    ) -> None:
+        """ "Cash/cheque payment" review items (docs/PAYMENTS.md section 8): one per
+        cash/cheque family (``payment_method.yaml``) and invoice month that is sent
+        but not paid, from ``dashboard.first_month``. Items no longer needed (marked
+        paid, paid by e-transfer, the family taken off the list) are closed."""
+        cash = {
+            household
+            for family_id in self._cash_families
+            if (household := index.household_for_family(family_id)) is not None
+        }
+        mode = self._rules.invoices.billing_month
+        floor = self._rules.dashboard.first_month
+        settled = {(p.household_id, p.billing_month) for p in self._repo.list_cash_payments()}
+        settled |= {
+            (f.family_id, f.billing_month)
+            for f in family_findings
+            if f.status is FamilyPaymentStatus.PAID
+        }
+        wanted: set[tuple[str, date]] = set()
+        for finding in findings:
+            if finding.family_id not in cash or finding.status not in _SENT:
+                continue
+            month = billing_month_for(finding.scheduled_on, mode)
+            if floor is not None and month < floor.replace(day=1):
+                continue
+            if (finding.family_id, month) not in settled:
+                wanted.add((finding.family_id, month))
+        items = []
+        for household, month in sorted(wanted):
+            ref = review_ref_cash_payment(household, month)
+            items.append(
+                ReviewItem(
+                    review_id=f"{ref.source.value}:{ref.source_id}",
+                    source=ref,
+                    match=ParsedMatch(
+                        target_id=household,
+                        score=0.0,
+                        confidence=Confidence.LOW,
+                        source_text=", ".join(
+                            s.display_name for s in households.get(household, ())
+                        ),
+                        rule_id=CASH_PAYMENT,
+                    ),
+                )
+            )
+        if items:
+            self._repo.add_review_items(items)
+        keep = {review_ref_cash_payment(h, m) for h, m in wanted}
+        self._repo.supersede_review_items(
+            item.review_id
+            for item in self._repo.list_review_items()  # pending only
+            if item.source.source_id.startswith("cash_payment:") and item.source not in keep
+        )
+
+    def _staff_balances(self, today: date) -> list[StaffBalance]:
+        """Every staff member's running balance (``staff_balance``): lessons and payments
+        from ``reconciliation.start_on`` (all history if unset) to today."""
+        since = self._rules.reconciliation.start_on or date.min
+        rules = self._rules.staff_payments
+        lessons = self._repo.list_lessons()  # answered reviews included
+        unbillable = unbillable_absences(
+            lessons, self._repo.list_attendance(), self._repo.list_students()
+        )
+        taught: dict[str, list[tuple[date, int]]] = {}
+        for lesson in lessons:
+            if not counts_toward_pay(lesson, unbillable) or lesson.match.target_id is None:
+                continue
+            day = lesson.starts_at.astimezone().date()
+            if since <= day <= today:
+                charged = rules.minutes_charged(lesson.minutes)
+                taught.setdefault(lesson.match.target_id, []).append((day, charged))
+        payments: dict[str, list[StaffPayment]] = {}
+        for payment in self._repo.list_staff_payments():  # accepted only
+            if payment.match.target_id is not None and since <= payment.paid_on <= today:
+                payments.setdefault(payment.match.target_id, []).append(payment)
+        tolerance = int(rules.amount_tolerance * 100)
+        balances = (
+            staff_balance(
+                member.staff_id,
+                member.hourly_wage,
+                taught.get(member.staff_id, []),
+                payments.get(member.staff_id, []),
+                tolerance,
+            )
+            for member in self._staff_roster
+        )
+        return [b for b in balances if b is not None]
 
     def _following_due(self, members: Sequence[Student], today: date) -> date | None:
         """The household's first due date after today (closes the last send window)."""
@@ -601,13 +1025,16 @@ class ReconciliationService:
         return min(upcoming, default=None)
 
     def _due_by_month(
-        self, members: Sequence[Student], months: Sequence[date]
+        self,
+        members: Sequence[Student],
+        months: Sequence[date],
+        expected: Callable[[Mapping[date, tuple[str, ...]]], dict[date, tuple[str, ...]]],
     ) -> dict[date, tuple[str, ...]]:
         """Who was due for each of ``months``: their due dates can fall in the month
         itself or the month after (``billing_month`` "same" / "previous")."""
         first, last = min(months), max(months)
         end = _month_start(last, +2) - timedelta(days=1)
-        due = family_due_dates(members, self._schedules, first, end)
+        due = expected(family_due_dates(members, self._schedules, first, end))
         grouped = due_by_billing_month(due, self._rules.invoices.billing_month)
         return {m: grouped[m] for m in months if m in grouped}
 

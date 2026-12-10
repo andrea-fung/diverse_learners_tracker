@@ -15,10 +15,16 @@ from invoice_tracking.domain.models import OutgoingEmail, RawEmail
 
 @runtime_checkable
 class EmailReader(Protocol):
-    """Read-only access to the manager's sent mail."""
+    """Read-only access to the manager's mail: sent invoices and received payments."""
 
     def list_sent_messages(self, since: datetime, query: str | None = None) -> Iterable[RawEmail]:
         """Sent messages from ``since`` onward, optionally narrowed by a provider search query."""
+        ...
+
+    def list_payment_emails(self, since: datetime, query: str) -> Iterable[RawEmail]:
+        """Received payment emails matching ``query`` from ``since`` onward, oldest first
+        (docs/PAYMENTS.md section 3.2). Headers only, as for sent mail, plus From,
+        Reply-To and Interac's X-PaymentKey and X-MessageType."""
         ...
 
     def get_messages(self, message_ids: Iterable[str]) -> list[RawEmail]:

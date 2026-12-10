@@ -95,13 +95,6 @@ class Thresholds(_RulesModel):
         return self
 
 
-class CalendarRules(_RulesModel):
-    """Patterns for recognising staff-payment notes in calendar events."""
-
-    staff_paid_patterns: tuple[PatternRule, ...]
-    generic_paid_phrases: tuple[PatternRule, ...] = ()
-
-
 class EmailRules(_RulesModel):
     """Patterns for recognising invoice emails, the family they concern, and the invoices
     they carry (docs/adr/0014).
@@ -152,22 +145,67 @@ class EmailRules(_RulesModel):
         return any(rule.compile().search(subject) for rule in self.reply_subject_patterns)
 
 
+#: Named groups every payment subject pattern must have (docs/PAYMENTS.md section 3.2).
+PAYMENT_SUBJECT_GROUPS = frozenset({"amount", "name"})
+
+
+class PaymentEmailRules(_RulesModel):
+    """How received Interac e-transfer emails are found and told apart
+    (docs/PAYMENTS.md sections 3.2 and 4).
+
+    - ``query``: the Gmail search for received payment emails.
+    - ``staff_bank_senders``: a From display name equal to one of these (case ignored) is
+      the bank, so the email is a staff payment confirmation.
+    - ``staff_subjects`` / ``family_subjects``: subject patterns, each with
+      ``(?P<amount>...)`` and ``(?P<name>...)``. A subject matching none isn't a payment.
+    """
+
+    query: str = Field(min_length=1)
+    staff_bank_senders: tuple[str, ...] = Field(min_length=1)
+    staff_subjects: tuple[PatternRule, ...] = Field(min_length=1)
+    family_subjects: tuple[PatternRule, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _subjects_have_amount_and_name(self) -> PaymentEmailRules:
+        for rule in (*self.staff_subjects, *self.family_subjects):
+            missing = PAYMENT_SUBJECT_GROUPS - set(rule.compile().groupindex)
+            if missing:
+                raise ValueError(
+                    f"payment subject pattern {rule.id!r} needs the named groups "
+                    f"{sorted(missing)} (e.g. (?P<amount>...))"
+                )
+        return self
+
+    def is_staff_bank(self, sender_name: str) -> bool:
+        """True if ``sender_name`` (a From display name) is one of the bank names."""
+        name = " ".join(sender_name.split()).casefold()
+        return any(name == " ".join(bank.split()).casefold() for bank in self.staff_bank_senders)
+
+
 class MatchingRules(_RulesModel):
-    """Root of ``config/matching_rules.yaml``."""
+    """Root of ``config/matching_rules.yaml``.
+
+    ``payments`` is optional: without it, payment emails aren't read (a home whose
+    ``matching_rules.yaml`` predates it keeps working until ``home update-rules``).
+    ``calendar`` held the patterns for "paid" notes in the calendar, dropped 9 Dec 2026
+    (lessons name their teacher; docs/PAYMENTS.md section 5.3). An older file that still
+    has it is accepted, and the block ignored.
+    """
 
     thresholds: Thresholds
-    calendar: CalendarRules
+    calendar: dict[str, object] | None = Field(default=None, exclude=True)
     email: EmailRules
+    payments: PaymentEmailRules | None = None
 
     @model_validator(mode="after")
     def _unique_rule_ids(self) -> MatchingRules:
         rules = (
-            *self.calendar.staff_paid_patterns,
-            *self.calendar.generic_paid_phrases,
             *self.email.invoice_subject_patterns,
             *self.email.reply_subject_patterns,
             *self.email.invoice_attachment_patterns,
             *self.email.invoice_attachment_name_patterns,
+            *(self.payments.staff_subjects if self.payments else ()),
+            *(self.payments.family_subjects if self.payments else ()),
         )
         ids = [rule.id for rule in rules]
         duplicates = sorted({i for i in ids if ids.count(i) > 1})

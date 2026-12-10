@@ -11,17 +11,29 @@ import pytest
 from streamlit.proto.SelectWidgetFilterMode_pb2 import FILTER_MODE_CONTAINS
 from streamlit.testing.v1 import AppTest
 
-from invoice_tracking.domain.enums import Confidence, ReviewDecision, Source
+from invoice_tracking.domain.enums import Confidence, LessonStatus, ReviewDecision, Source
 from invoice_tracking.domain.models import (
+    NOT_A_FAMILY_TARGET,
+    FamilyPayment,
     InvoiceSentEvent,
+    LessonRecord,
     ParsedMatch,
     RawEmail,
     ReviewItem,
     SourceRef,
+    Staff,
+    StaffPayment,
     Student,
     StudentInvoiceSent,
 )
-from invoice_tracking.ports.repository import review_ref_invoice_email, review_ref_student_invoice
+from invoice_tracking.ports.repository import (
+    review_ref_family_payment,
+    review_ref_invoice_email,
+    review_ref_lesson,
+    review_ref_parent_name,
+    review_ref_staff_payment,
+    review_ref_student_invoice,
+)
 from invoice_tracking.settings import get_settings
 from invoice_tracking.storage.db import init_db, make_engine
 from invoice_tracking.storage.sqlite_repository import SqliteRepository
@@ -489,3 +501,240 @@ def test_decision_is_kept_when_recalculating_fails(
     assert not at.exception
     assert _decisions(repo)["email"][0] is ReviewDecision.REJECTED  # saved anyway
     assert any("couldn't be updated" in w.value for w in at.warning)
+
+
+# ---- "Which staff member taught this?" (docs/PAYMENTS.md section 5.3) ----------------
+
+
+def _lesson_card(repo: SqliteRepository) -> str:
+    """A lesson naming a teacher not on file, with its review item; returns its ID."""
+    repo.upsert_staff(
+        [
+            Staff(staff_id="c1", name="Casey Tutor"),
+            Staff(staff_id="m1", name="Morgan Teacher"),
+        ]
+    )
+    lesson = LessonRecord(
+        event_id="evt-1",
+        starts_at=datetime(2026, 11, 3, 21, 0, tzinfo=UTC),
+        minutes=45,
+        status=LessonStatus.STAFF_UNKNOWN,
+        match=ParsedMatch(
+            target_id=None,
+            score=0.0,
+            confidence=Confidence.LOW,
+            source_text="Alex Example (Lesson with Robin New)",
+            rule_id="lesson_staff_unknown",
+        ),
+    )
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    repo.replace_lessons(start, datetime(2026, 12, 1, tzinfo=UTC), [lesson])
+    ref = review_ref_lesson(lesson)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    repo.add_review_items([ReviewItem(review_id=review_id, source=ref, match=lesson.match)])
+    return review_id
+
+
+def test_which_teacher_card_shows_the_lesson_and_saves_the_choice(repo: SqliteRepository) -> None:
+    review_id = _lesson_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "Alex Example (Lesson with Robin New)" in card
+    assert "45 min" in card
+    box = at.selectbox(key=f"flow-{review_id}-staff")
+    assert list(box.options) == ["Casey Tutor", "Morgan Teacher", "The owner (not paid here)"]
+    box.set_value("m1").run()
+    at.button(key=f"flow-{review_id}-confirm").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REASSIGNED, "m1")
+    (lesson,) = repo.list_lessons()
+    assert lesson.counts_toward_pay
+
+
+def test_which_teacher_owner_or_not_a_lesson(repo: SqliteRepository) -> None:
+    review_id = _lesson_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key=f"flow-{review_id}-not-lesson").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)
+    assert list(repo.list_lessons()) == []
+
+
+# ---- "Staff payment" (docs/PAYMENTS.md section 5.1) ------------------------------------
+
+
+def _staff_payment_card(repo: SqliteRepository) -> str:
+    repo.upsert_staff([Staff(staff_id="c1", name="Casey Tutor")])
+    payment = StaffPayment(
+        email_message_id="b1",
+        paid_on=date(2026, 11, 15),
+        amount_cents=5000,
+        match=ParsedMatch(
+            target_id=None,
+            score=0.0,
+            confidence=Confidence.LOW,
+            source_text="Interac e-Transfer: Your $50.00 transfer to ROBIN NEW has been "
+            "successfully deposited.",
+            rule_id="staff_payee_not_found",
+        ),
+    )
+    repo.upsert_staff_payments([payment])
+    ref = review_ref_staff_payment(payment)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    repo.add_review_items(
+        [
+            ReviewItem(
+                review_id=review_id,
+                source=ref,
+                match=payment.match,
+                issue_key="staff_payee:robin new",
+            )
+        ]
+    )
+    return review_id
+
+
+def test_staff_payment_card_saves_who_was_paid(repo: SqliteRepository) -> None:
+    review_id = _staff_payment_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "transfer to ROBIN NEW" in card
+    assert "Sun 15 Nov 2026" in card
+    at.selectbox(key=f"flow-{review_id}-staff").set_value("c1").run()
+    at.button(key=f"flow-{review_id}-confirm").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REASSIGNED, "c1")
+    assert [p.match.target_id for p in repo.list_staff_payments()] == ["c1"]
+
+
+def test_not_a_staff_payment(repo: SqliteRepository) -> None:
+    review_id = _staff_payment_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key=f"flow-{review_id}-not-staff").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)
+    assert repo.list_staff_payments() == []
+
+
+# ---- "Payer not on file" / "Payer matches several families" (PAYMENTS.md 6.2) ----------
+
+
+def _payer_card(repo: SqliteRepository, candidates: tuple[str, ...] = ()) -> str:
+    payment = FamilyPayment(
+        email_message_id="f1",
+        paid_on=date(2026, 11, 15),
+        amount_cents=123450,
+        payer_name="Lee Newpayer",
+        candidates=candidates,
+        match=ParsedMatch(
+            target_id=None,
+            score=0.0,
+            confidence=Confidence.MEDIUM if candidates else Confidence.LOW,
+            source_text="Interac e-Transfer: You've received $1,234.50 from LEE NEWPAYER and "
+            "it has been automatically deposited.",
+            rule_id="payer_several_families" if candidates else "payer_not_on_file",
+        ),
+    )
+    repo.upsert_family_payments([payment])
+    ref = review_ref_family_payment(payment)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    repo.add_review_items(
+        [
+            ReviewItem(
+                review_id=review_id,
+                source=ref,
+                match=payment.match,
+                issue_key="family_payer:lee newpayer",
+            )
+        ]
+    )
+    return review_id
+
+
+def test_payer_card_saves_the_family(repo: SqliteRepository) -> None:
+    review_id = _payer_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "Payer not on file" in card
+    assert "Is Lee Newpayer paying for a student" in card
+    assert "$1,234.50" in card
+    assert "Sun 15 Nov 2026" in card
+    family = at.selectbox(key=f"flow-{review_id}-family")
+    assert len(family.options) == 2  # every family
+    family.set_value("fam-b").run()
+    at.button(key=f"flow-{review_id}-confirm").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REASSIGNED, "fam-b")
+    assert [p.match.target_id for p in repo.list_family_payments()] == ["fam-b"]
+
+
+def test_several_families_lists_only_the_matches(repo: SqliteRepository) -> None:
+    review_id = _payer_card(repo, candidates=("fam-a",))
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert "Payer matches several families" in " ".join(m.value for m in at.markdown)
+    assert len(at.selectbox(key=f"flow-{review_id}-family").options) == 1
+
+
+def test_not_a_family_payment(repo: SqliteRepository) -> None:
+    review_id = _payer_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key=f"flow-{review_id}-not-family").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REASSIGNED, NOT_A_FAMILY_TARGET)
+    assert repo.list_family_payments() == []
+
+
+# ---- "Parent name missing" ----------------------------------------------------------------
+
+
+def _parent_name_card(repo: SqliteRepository) -> str:
+    repo.upsert_students([_student("s3", "Lou Newkid", "fam-c", "", "lou@example.test")])
+    ref = review_ref_parent_name("fam-c")
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    match = ParsedMatch(
+        target_id="fam-c",
+        score=0.0,
+        confidence=Confidence.LOW,
+        source_text="Lou Newkid",
+        rule_id="parent_name_missing",
+    )
+    repo.add_review_items([ReviewItem(review_id=review_id, source=ref, match=match)])
+    return review_id
+
+
+def test_parent_name_missing_card(repo: SqliteRepository) -> None:
+    review_id = _parent_name_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "Parent name missing" in card
+    assert "Lou Newkid" in card
+    assert "Who is the parent?" in card
+    at.button(key=f"flow-{review_id}-dismiss").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)
+
+
+def test_parent_name_typed_on_the_card_is_used(repo: SqliteRepository) -> None:
+    review_id = _parent_name_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.text_input(key=f"flow-{review_id}-name").set_value("  Pat   Newkid ").run()
+    at.button(key=f"flow-{review_id}-save").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.ACCEPTED, "fam-c")
+    assert repo.list_parent_names() == {"fam-c": "Pat Newkid"}
+    (student,) = [s for s in repo.list_students() if s.student_id == "s3"]
+    assert student.parent_contact_name == "Pat Newkid"
+
+
+def test_parent_name_card_needs_a_name(repo: SqliteRepository) -> None:
+    review_id = _parent_name_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key=f"flow-{review_id}-save").click().run()
+    assert any("Type the parent's name" in e.value for e in at.error)
+    assert _decisions(repo)[review_id][0] is ReviewDecision.PENDING
+    assert repo.list_parent_names() == {}

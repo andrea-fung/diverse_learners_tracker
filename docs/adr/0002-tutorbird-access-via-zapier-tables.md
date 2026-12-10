@@ -25,9 +25,16 @@ provides `listTableRecords` / `getTableRecord`.
 
 - Two free 2-step Zaps: TutorBird trigger → Zapier Tables *Create Record*, one table each
   for invoices and students. **0 tasks used.** Family payments (*Payment Added*) are not
-  tracked (decided Dec 2026).
+  tracked (decided Dec 2026). *Updated 9–10 Dec 2026:* family payments come from
+  Interac e-transfer emails in Gmail instead, still not through this Zap
+  ([ADR 0016](0016-payments-from-interac-email-headers.md)).
 - `bridges/zapier_tables/read.mjs` (Node, pinned `@zapier/zapier-sdk`) lists a table's
   records as JSON on stdout. It reads the Zapier credentials from the repo's `.env`.
+  *Updated Dec 2026:* the bridge reads no `.env` itself. `ZapierTablesSource` reads the
+  client ID and secret from the data home's `.env`
+  (`~/Library/Application Support/Diverse-learners/Invoice Tracker/.env`) and passes them
+  to `read.mjs` in its environment, never as arguments (docs/DESKTOP_APP.md section 4,
+  `bridges/zapier_tables/README.md`).
 - `connectors/tutorbird/zapier_tables.py` (`ZapierTablesSource`) runs the bridge and
   validates the records into domain models, keyed on TutorBird IDs.
 - **All TutorBird data comes only from Zapier Tables, with no history backfill**
@@ -37,6 +44,8 @@ provides `listTableRecords` / `getTableRecord`.
 - `SheetsRelaySource` is stubbed as a fallback (1 task per record) and `McpTutorBirdSource`
   as a placeholder.
 - The **staff roster** lives in `config/staff.yaml`. Staff payments come only from the calendar (0009).
+  *Updated 9 Dec 2026:* planned to come from Beem e-transfer confirmation emails
+  instead; the calendar gives the lessons taught (docs/PAYMENTS.md).
 - **Zapier Forms are not used.** Tracking, matching and reminders run locally, and reminders
   are sent through the Gmail API, so they cost 0 Zapier tasks.
 

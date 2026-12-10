@@ -50,20 +50,33 @@ class BillingMonth(StrEnum):
     SAME = "same"  # due Nov 1 -> the November invoice
 
 
-class StaffPaymentStatus(StrEnum):
-    """Status of one staff member's pay for one pay period."""
+class FamilyPaymentStatus(StrEnum):
+    """Whether a family's invoices for one billing month are paid (PAYMENTS.md 6.3)."""
 
-    NOT_YET_DUE = "not_yet_due"
-    PAID_ON_TIME = "paid_on_time"
-    PAID_LATE = "paid_late"
-    OVERDUE = "overdue"
+    PAID = "paid"
+    PARTLY_PAID = "partly_paid"
+    UNPAID = "unpaid"
 
 
-class PayPeriodKind(StrEnum):
-    """How often staff are paid."""
+class LessonStatus(StrEnum):
+    """What the tracker can tell about one lesson from the calendar
+    (docs/PAYMENTS.md section 5.3)."""
 
-    MONTHLY = "monthly"  # 1st to last day of the month
-    SEMI_MONTHLY = "semi-monthly"  # 1st-15th and 16th to last day of the month
+    #: One staff member taught it: counts toward their pay.
+    STAFF = "staff"
+    #: The owner taught it: not paid through the tracker.
+    OWNER = "owner"
+    #: The title names nobody in ``staff.yaml`` (or several): "Which staff member
+    #: taught this?".
+    STAFF_UNKNOWN = "staff_unknown"
+    #: The title names no teacher (the old ``(Lesson)`` format): same question.
+    NO_STAFF = "no_staff"
+    #: Marked ``(Absent)``: not counted toward pay (decision pending, 9 Dec 2026).
+    ABSENT = "absent"
+
+    @property
+    def needs_review(self) -> bool:
+        return self in (LessonStatus.STAFF_UNKNOWN, LessonStatus.NO_STAFF)
 
 
 class ReviewDecision(StrEnum):
@@ -83,6 +96,7 @@ class ReminderKind(StrEnum):
     """Kinds of reminder emails."""
 
     INVOICE_NOT_SENT = "invoice_not_sent"
+    #: No longer raised (staff pay is a balance, 10 Dec 2026); kept for logged reminders.
     STAFF_NOT_PAID = "staff_not_paid"
 
 

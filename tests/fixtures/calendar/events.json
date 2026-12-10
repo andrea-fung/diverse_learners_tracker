@@ -1,50 +1,56 @@
 [
   {
     "event_id": "evt-fake-001",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-03T09:00:00-05:00",
-    "ends_at": "2026-11-03T09:15:00-05:00",
-    "title": "paid Casey",
-    "notes": null
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-03T16:00:00-05:00",
+    "ends_at": "2026-11-03T17:00:00-05:00",
+    "title": "Alex Example (Lesson with Casey Tutor)",
+    "notes": null,
+    "all_day": false
   },
   {
     "event_id": "evt-fake-002",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-04T12:00:00-05:00",
-    "ends_at": "2026-11-04T12:30:00-05:00",
-    "title": "Admin",
-    "notes": "Morgan paid - October sessions"
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-04T16:00:00-05:00",
+    "ends_at": "2026-11-04T16:45:00-05:00",
+    "title": "2 Students (Lesson with Morgan Teacher)",
+    "notes": "- Jamie Example\n- Jordan Sample",
+    "all_day": false
   },
   {
     "event_id": "evt-fake-003",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-05T17:00:00-05:00",
-    "ends_at": "2026-11-05T17:10:00-05:00",
-    "title": "staff member paid",
-    "notes": null
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-05T15:00:00-05:00",
+    "ends_at": "2026-11-05T16:00:00-05:00",
+    "title": "Taylor Sample (Lesson with Pat Owner)",
+    "notes": null,
+    "all_day": false
   },
   {
     "event_id": "evt-fake-004",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-06T08:00:00-05:00",
-    "ends_at": "2026-11-06T08:30:00-05:00",
-    "title": "pay Sam?",
-    "notes": "check hours first"
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-05T17:00:00-05:00",
+    "ends_at": "2026-11-05T18:00:00-05:00",
+    "title": "(Absent) Alex Example (Lesson with Casey Tutor)",
+    "notes": null,
+    "all_day": false
   },
   {
     "event_id": "evt-fake-005",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-07T19:00:00-05:00",
-    "ends_at": "2026-11-07T21:00:00-05:00",
-    "title": "Dinner with friends",
-    "notes": null
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-06T16:00:00-05:00",
+    "ends_at": "2026-11-06T17:30:00-05:00",
+    "title": "Riley Example (Lesson with Robin Newperson)",
+    "notes": null,
+    "all_day": false
   },
   {
     "event_id": "evt-fake-006",
-    "calendar_name": "Personal",
-    "starts_at": "2026-11-08T10:00:00-05:00",
-    "ends_at": "2026-11-08T10:05:00-05:00",
-    "title": "Paid Mo and Sammy",
-    "notes": null
+    "calendar_name": "Lessons",
+    "starts_at": "2026-11-07T00:00:00-05:00",
+    "ends_at": "2026-11-08T00:00:00-05:00",
+    "title": "Staff meeting",
+    "notes": null,
+    "all_day": true
   }
 ]

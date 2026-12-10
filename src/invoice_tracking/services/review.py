@@ -42,6 +42,7 @@ from typing import Protocol
 
 from invoice_tracking.domain.enums import ReviewDecision
 from invoice_tracking.domain.households import normalize_email
+from invoice_tracking.domain.models import NOT_A_FAMILY_TARGET, CashPayment
 from invoice_tracking.ports import ReviewDecisions
 from invoice_tracking.ports.repository import MULTI_TARGET_SEP
 
@@ -224,3 +225,72 @@ def resolve_no_attachment(
         repo.correct_invoice_months(email_message_id, months)
     repo.count_invoices_as_sent(email_message_id, students * len(set(months)))
     repo.decide(review_id, ReviewDecision.ACCEPTED)
+
+
+def resolve_lesson_teacher(repo: ReviewDecisions, *, review_id: str, taught_by: str | None) -> None:
+    """ "Which staff member taught this?" (docs/PAYMENTS.md section 5.3): ``taught_by`` is
+    the staff ID, ``OWNER_TARGET`` for the owner, or None for "not a lesson" (rejected:
+    it doesn't count). The answer is for this lesson only: lessons have no issue key, so
+    nothing is remembered (fix ``staff.yaml`` for a name that keeps coming up)."""
+    if taught_by is None:
+        repo.decide(review_id, ReviewDecision.REJECTED)
+    else:
+        repo.decide(review_id, ReviewDecision.REASSIGNED, taught_by)
+
+
+def resolve_staff_payment(repo: ReviewDecisions, *, review_id: str, staff_id: str | None) -> None:
+    """ "Staff payment" (docs/PAYMENTS.md section 5.1): a bank confirmation whose payee
+    isn't in ``staff.yaml``. ``staff_id`` is who was paid; None = not a staff payment
+    (rejected: it doesn't count). The answer is remembered for the same payee name, so
+    later confirmations to that name count for that person automatically."""
+    if staff_id is None:
+        repo.decide(review_id, ReviewDecision.REJECTED)
+    else:
+        repo.decide(review_id, ReviewDecision.REASSIGNED, staff_id)
+
+
+def resolve_family_payer(
+    repo: ReviewDecisions, *, review_id: str, household_id: str | None
+) -> None:
+    """ "Payer not on file" / "Payer matches several families" (docs/PAYMENTS.md 6.2):
+    ``household_id`` is the family the payment is from; None = not a family payment.
+    Both answers are remembered for the payer's name, so their later payments are
+    matched (or ignored) without asking."""
+    repo.decide(review_id, ReviewDecision.REASSIGNED, household_id or NOT_A_FAMILY_TARGET)
+
+
+def add_parent_name(repo: ReviewDecisions, *, review_id: str, household_id: str, name: str) -> None:
+    """ "Parent name missing" answered with a name: used as the family's parent (dashboard,
+    reminders, matching e-transfers by name) until TutorBird has one. Raises
+    ``ValueError`` if blank."""
+    repo.set_parent_name(household_id, name)
+    repo.decide(review_id, ReviewDecision.ACCEPTED, household_id)
+
+
+def dismiss_parent_name(repo: ReviewDecisions, *, review_id: str) -> None:
+    """ "Parent name missing" answered "No parent to add" (e.g. an adult student): the
+    family keeps its students' names and isn't asked about again."""
+    repo.decide(review_id, ReviewDecision.REJECTED)
+
+
+def mark_cash_paid(
+    repo: ReviewDecisions,
+    *,
+    review_id: str,
+    household_id: str,
+    billing_month: date,
+    marked_on: date,
+) -> None:
+    """ "Cash/cheque payment" answered **Paid** (docs/PAYMENTS.md section 8): the
+    family's invoices for ``billing_month`` are paid in full (marked ``marked_on``).
+    Undo with ``undo_cash_paid``."""
+    repo.mark_cash_payment(
+        CashPayment(household_id=household_id, billing_month=billing_month, marked_on=marked_on)
+    )
+    repo.decide(review_id, ReviewDecision.ACCEPTED, household_id, remember=False)
+
+
+def undo_cash_paid(repo: ReviewDecisions, *, household_id: str, billing_month: date) -> None:
+    """A month marked **Paid** by mistake (the "Paid by hand" list): the mark is
+    deleted, and the next reconcile puts its "Cash/cheque payment" item back."""
+    repo.unmark_cash_payment(household_id, billing_month)

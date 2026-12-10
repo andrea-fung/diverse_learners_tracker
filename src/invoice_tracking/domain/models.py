@@ -13,18 +13,20 @@ Personal data: ``Student.display_name``, ``Staff.name``, emails, amounts and any
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from invoice_tracking.domain.enums import (
     Confidence,
+    FamilyPaymentStatus,
     InvoiceMatchLevel,
     InvoiceStatus,
+    LessonStatus,
     ReminderKind,
     ReminderOutcome,
     ReviewDecision,
     Source,
-    StaffPaymentStatus,
 )
 
 
@@ -97,11 +99,22 @@ class Student(DomainModel):
 
 
 class Staff(DomainModel):
-    """A staff member, from config/staff.yaml (TutorBird has no staff export)."""
+    """A staff member, from config/staff.yaml (TutorBird has no staff export).
+
+    ``hourly_wage`` is for the planned staff payment checks (docs/PAYMENTS.md section
+    5.3): what a staff member is owed for a pay period is the hours of the lessons whose
+    calendar title names them (``name`` or an alias) times their wage. The wage stays in
+    the config file only: the database keeps the ID, name and aliases.
+    """
 
     staff_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     aliases: tuple[str, ...] = ()
+    #: Pay per hour taught, in the business currency (``rules.yaml`` ``currency``).
+    hourly_wage: Decimal | None = Field(default=None, ge=0, max_digits=8, decimal_places=2)
+    #: Other names the bank's confirmation may use for them (e.g. a legal name); their
+    #: ``name`` always counts (docs/PAYMENTS.md section 5.1). Config only.
+    payee_names: tuple[str, ...] = ()
 
 
 class Invoice(DomainModel):
@@ -118,6 +131,8 @@ class Invoice(DomainModel):
     invoice_number: str | None = None
     issued_on: date
     due_on: date | None = None
+    #: The first day of the period it bills ("Start date"): its billing month.
+    period_start: date | None = None
     amount_cents: int = Field(ge=0)
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     void: bool = False
@@ -128,10 +143,15 @@ class Invoice(DomainModel):
 
 
 class RawEmail(DomainModel):
-    """A sent email as returned by an EmailReader, before parsing.
+    """An email as returned by an EmailReader, before parsing.
 
     Headers and attachment filenames only: the body is never read (decided Dec 2026),
     so no message text is fetched or stored.
+
+    Sent invoice emails fill ``to`` and ``subject``. Received payment emails
+    (``EmailReader.list_payment_emails``, docs/PAYMENTS.md section 3.2) also fill the
+    sender fields and Interac's two headers; for them ``sent_at`` is when the email
+    arrived (the deposit date). Sender names and addresses are personal: never log them.
     """
 
     message_id: str = Field(min_length=1)
@@ -141,6 +161,17 @@ class RawEmail(DomainModel):
     subject: str = ""
     attachment_names: tuple[str, ...] = Field(
         default=(), description="Attachment filenames only; contents are never downloaded"
+    )
+    sender_name: str = Field(default="", description="From display name (payment emails only)")
+    sender_address: str = Field(default="", description="From address (payment emails only)")
+    reply_to: tuple[str, ...] = Field(
+        default=(), description="Reply-To addresses (payment emails only)"
+    )
+    payment_key: str | None = Field(
+        default=None, description="Interac X-PaymentKey: one per transfer (payment emails only)"
+    )
+    message_type: str | None = Field(
+        default=None, description="Interac X-MessageType, a cross-check only (payment emails)"
     )
 
 
@@ -153,6 +184,7 @@ class RawCalendarEvent(DomainModel):
     ends_at: datetime
     title: str = ""
     notes: str | None = None
+    all_day: bool = False
 
 
 class OutgoingEmail(DomainModel):
@@ -269,11 +301,76 @@ class InvoiceSentEvent(DomainModel):
         return self.unnamed_without_month > 0 and not self.billing_months
 
 
-class StaffPayment(DomainModel):
-    """Evidence (from a calendar note) that a staff member was paid on a date."""
+#: ``LessonRecord.match.target_id`` for a lesson the owner taught.
+OWNER_TARGET = "owner"
 
-    calendar_event_id: str = Field(min_length=1)
+
+class LessonRecord(DomainModel):
+    """A lesson from the TutorBird calendar, as stored (docs/PAYMENTS.md section 5.3).
+
+    ``match.target_id`` is the staff ID of who taught it, ``OWNER_TARGET`` for the owner,
+    or None while unknown. ``match.source_text`` is the teacher's name from the title;
+    for a lesson that needs review it's the whole title instead, so the manager can tell
+    which lesson it is (it names the student: personal data, never logged).
+    """
+
+    event_id: str = Field(min_length=1)
+    starts_at: datetime
+    minutes: int = Field(ge=0)
+    status: LessonStatus
+    group: bool = False
+    match: ParsedMatch
+    #: The students taught: the title's name, or for a group the names in the notes
+    #: (personal data). Used to find the lesson's attendance.
+    students: tuple[str, ...] = ()
+
+    @property
+    def needs_review(self) -> bool:
+        return self.status.needs_review
+
+    @property
+    def counts_toward_pay(self) -> bool:
+        """Taught by a staff member (absent and owner lessons don't count)."""
+        return self.status is LessonStatus.STAFF and self.match.target_id is not None
+
+
+class StaffPayment(DomainModel):
+    """A bank confirmation that a staff member was paid (docs/PAYMENTS.md section 5).
+
+    From a Beem "Your $X transfer to NAME has been successfully deposited" email.
+    ``paid_on`` is the deposit date (the email's local date). ``match.target_id`` is the
+    staff ID; ``match.source_text`` is the email subject (names the staff member).
+    ``payment_key`` is Interac's X-PaymentKey (one per transfer), if present.
+    """
+
+    email_message_id: str = Field(min_length=1)
+    payment_key: str | None = None
     paid_on: date
+    amount_cents: int = Field(ge=0)
+    match: ParsedMatch
+
+
+#: ``FamilyPayment.match.target_id`` decided in review as "not a family payment".
+NOT_A_FAMILY_TARGET = "not_a_family"
+
+
+class FamilyPayment(DomainModel):
+    """An Interac e-transfer a family sent (docs/PAYMENTS.md section 6).
+
+    From a "You've received $X from NAME and it has been automatically deposited" or a
+    "NAME sent you $X. Claim your deposit" email. ``paid_on`` is the email's local date.
+    ``payer_name`` is the From display name (personal data, never logged).
+    ``match.target_id`` is the household ID (docs/adr/0015), or None while unknown;
+    ``match.source_text`` is the email subject. ``candidates`` are the households the
+    payer's name matched when it matched several (the review drop-down lists only those).
+    """
+
+    email_message_id: str = Field(min_length=1)
+    payment_key: str | None = None
+    paid_on: date
+    amount_cents: int = Field(ge=0)
+    payer_name: str = ""
+    candidates: tuple[str, ...] = ()
     match: ParsedMatch
 
 
@@ -363,15 +460,79 @@ class InvoiceEmailCheck(DomainModel):
         return max(self.expected - self.found, len(self.missing), 0)
 
 
-class StaffPaymentFinding(DomainModel):
-    """Reconciliation result for one staff member's pay period."""
+class CashPayment(DomainModel):
+    """A cash/cheque family's month marked **Paid** in the Review queue
+    (docs/PAYMENTS.md section 8): paid in full, with no amount and no method."""
+
+    household_id: str = Field(min_length=1)
+    billing_month: date
+    #: The day the manager clicked **Paid**.
+    marked_on: date
+
+    @field_validator("billing_month")
+    @classmethod
+    def _first_of_month(cls, value: date) -> date:
+        if value.day != 1:
+            raise ValueError("billing_month must be the first of a month")
+        return value
+
+
+class FamilyPaymentFinding(DomainModel):
+    """Whether one household's TutorBird invoices for one billing month are paid
+    (docs/PAYMENTS.md section 6.3). Payments pay invoices oldest month first, by
+    amount; ``credit_cents`` (on the newest month) is what's left over."""
+
+    family_id: str = Field(min_length=1, description="Household ID (docs/adr/0015)")
+    billing_month: date
+    invoices: int = Field(ge=1)
+    invoiced_cents: int = Field(ge=0)
+    paid_cents: int = Field(ge=0)
+    credit_cents: int = Field(default=0, ge=0)
+    status: FamilyPaymentStatus
+    paid_dates: tuple[date, ...] = ()
+
+
+class StaffWeek(DomainModel):
+    """One staff member's lessons in one week (Monday to Sunday): what they're worth
+    (None without a wage) and how much of that is still unpaid."""
+
+    week_start: date  # a Monday
+    minutes: int = Field(ge=0)
+    owed_cents: int | None = Field(default=None, ge=0)
+    unpaid_cents: int = Field(default=0, ge=0)
+
+    @property
+    def paid(self) -> bool:
+        """Every lesson that week is paid (unknown without a wage: not paid)."""
+        return self.owed_cents is not None and self.unpaid_cents == 0
+
+
+class StaffBalance(DomainModel):
+    """One staff member's pay, as a running balance (docs/PAYMENTS.md section 5;
+    decided 10 Dec 2026, replacing pay periods).
+
+    Every lesson they taught adds what it's worth (minutes x hourly wage); every payment
+    to them pays off the oldest unpaid lessons first. ``owed_cents``: all their lessons
+    (None when no wage is set). ``paid_cents``: all payments to them. ``weeks``: the
+    weeks they taught, oldest first, each with what's still unpaid.
+    """
 
     staff_id: str
-    period_start: date
-    period_end: date
-    due_on: date
-    status: StaffPaymentStatus
-    paid_on: date | None = None
+    minutes: int = Field(default=0, ge=0)
+    owed_cents: int | None = Field(default=None, ge=0)
+    paid_cents: int = Field(default=0, ge=0)
+    last_paid_on: date | None = None
+    weeks: tuple[StaffWeek, ...] = ()
+
+    @property
+    def unpaid_cents(self) -> int:
+        """What the lessons still unpaid are worth."""
+        return sum(w.unpaid_cents for w in self.weeks)
+
+    @property
+    def balance_cents(self) -> int | None:
+        """Still owed (positive) or paid ahead (negative, credit); None without a wage."""
+        return None if self.owed_cents is None else self.owed_cents - self.paid_cents
 
 
 # --------------------------------------------------------------------------- reminders
@@ -415,3 +576,42 @@ class Reminder(DomainModel):
     outcome: ReminderOutcome
     attempted_at: datetime
     message_id: str | None = None
+
+
+class Attendance(DomainModel):
+    """One student's attendance at one lesson, from TutorBird's attendance Zap
+    (Zapier Table ``Tutorbird_attendance``).
+
+    ``event_on`` is the lesson date as written; ``event_at`` the time too, when the
+    value had one with a timezone. ``attendance`` is TutorBird's text, e.g.
+    "Present", "Absent", "Absent, notice given" or "Unrecorded".
+    """
+
+    event_id: str | None = Field(default=None, description="TutorBird's lesson ID (evt_...)")
+    student_id: str = Field(min_length=1)
+    family_id: str | None = None
+    event_on: date
+    event_at: datetime | None = None
+    attendance: str = ""
+
+    @property
+    def key(self) -> str:
+        """One row per student and lesson (the latest record wins)."""
+        return f"{self.event_id or self.event_on.isoformat()}:{self.student_id}"
+
+    @property
+    def notice_given(self) -> bool:
+        """Absent with notice: the lesson isn't billable (decided 9 Dec 2026)."""
+        words = " ".join(
+            "".join(c if c.isalnum() else " " for c in self.attendance.lower()).split()
+        )
+        return "absent notice given" in words
+
+    @property
+    def lesson_days(self) -> frozenset[date]:
+        """The dates the lesson may be on: as written, and in local time (they differ
+        when a UTC time crosses midnight)."""
+        days = {self.event_on}
+        if self.event_at is not None and self.event_at.tzinfo is not None:
+            days.add(self.event_at.astimezone().date())
+        return frozenset(days)

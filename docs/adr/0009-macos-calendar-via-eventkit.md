@@ -9,6 +9,16 @@ Staff-payment notes live in the manager's personal calendar (iCloud or "On My Ma
 and they are the only record of staff payments. We need event titles **and notes** over a
 date range, reliably, on macOS.
 
+*Updated 9–10 Dec 2026:* staff payments come from Beem e-transfer emails, not calendar
+notes ([ADR 0016](0016-payments-from-interac-email-headers.md); built 9 Dec 2026), and
+staff pay is a running balance of the lessons below
+([ADR 0017](0017-staff-pay-as-a-running-balance.md)). The calendar is still read through EventKit, for
+a different purpose: the **lessons**, one event each, whose title names the staff member
+who taught it. The event lengths give the hours they taught. The decision below
+(EventKit, permissions, `INVOICE_TRACKING_CALENDAR_NAMES`) is unchanged. The reader was
+built 9 Dec 2026; calendar access must be allowed (Full Access, the only kind that can
+read events) for the app running the command, e.g. Terminal.app.
+
 ## Decision
 
 Use **EventKit** via `pyobjc-framework-EventKit` (the `calendar` extra), behind `CalendarSource`.

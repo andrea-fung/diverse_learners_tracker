@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import date
 
-from invoice_tracking.domain.models import Invoice, Student
+from invoice_tracking.domain.models import Attendance, Invoice, Student
 
 
 class SheetsRelaySource:
@@ -28,4 +28,7 @@ class SheetsRelaySource:
         raise NotImplementedError("Fallback only: build if the Zapier Tables route is retired")
 
     def fetch_invoices(self, since: date | None = None) -> Iterable[Invoice]:
+        raise NotImplementedError("Fallback only: build if the Zapier Tables route is retired")
+
+    def fetch_attendance(self) -> Iterable[Attendance]:
         raise NotImplementedError("Fallback only: build if the Zapier Tables route is retired")

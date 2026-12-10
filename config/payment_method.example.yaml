@@ -1,0 +1,23 @@
+# Families who pay by cash or cheque. FICTIONAL EXAMPLE.
+# Copy to config/payment_method.yaml (gitignored) and list the real families.
+# Everyone not listed here pays by e-transfer (docs/PAYMENTS.md section 7).
+#
+# For each family:
+#   family_id   the TutorBird family ID (starts with "fml_"). The tracker uses this.
+#   note        anything that helps you recognise the family, e.g. the parent's
+#               surname. For you only: the tracker ignores it.
+#
+# Their invoices are still emailed and checked as usual. Only their payments differ:
+# once a month's invoice is sent, a "Cash/cheque payment" item waits in the Review
+# queue until you click Paid.
+#
+# A family can pay both ways: an e-transfer from a listed family still counts.
+
+cash_or_cheque:
+  - family_id: "fml_ABC123"
+    note: "Example family, pays by cheque"
+  - family_id: "fml_XYZ789"
+    note: "Sample family, pays cash"
+
+# No cash or cheque families? Leave the list empty:
+# cash_or_cheque: []

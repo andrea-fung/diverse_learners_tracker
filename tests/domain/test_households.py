@@ -7,9 +7,12 @@ import pytest
 from invoice_tracking.domain.enums import Source
 from invoice_tracking.domain.households import (
     HouseholdIndex,
+    apply_parent_names,
+    households_missing_parent_name,
     near_duplicate_emails,
     normalize_email,
     normalize_name,
+    parent_names_replaced,
 )
 from invoice_tracking.domain.models import SourceRef, Student
 from tests.fakes.fixtures import load_models
@@ -191,3 +194,64 @@ def test_zapier_invoice_family_id_maps_to_its_household() -> None:
     )
     assert index.household_for_family("fam-b") == "fam-a"  # split sibling's account
     assert index.household_for_family("fam-unknown") is None
+
+
+def _kid(sid: str, family: str, *, parent: str | None = None, active: bool = True) -> Student:
+    return Student(
+        student_id=sid,
+        display_name=f"Kid {sid}",
+        family_id=family,
+        parent_contact_name=parent,
+        active=active,
+        source=SourceRef(source=Source.TUTORBIRD_ZAPIER_TABLES, source_id=sid),
+    )
+
+
+def test_households_missing_parent_name() -> None:
+    students = [
+        _kid("a1", "fam-a"),
+        _kid("a2", "fam-a", parent="Pat Example"),  # a sibling's name covers the family
+        _kid("b1", "fam-b", parent="  "),  # blank counts as missing
+        _kid("b2", "fam-b", active=False),
+        _kid("c1", "fam-c", active=False),  # no active student: not asked
+    ]
+    missing = households_missing_parent_name(students)
+    assert list(missing) == ["fam-b"]
+    assert [s.student_id for s in missing["fam-b"]] == ["b1"]  # active students only
+    assert households_missing_parent_name([]) == {}
+
+
+# ---- parent names typed in review (apply_parent_names)
+
+
+def test_typed_parent_name_fills_every_sibling() -> None:
+    students = [_student("s1", "f1", "a@example.test"), _student("s2", "f2", "a@example.test")]
+    filled = apply_parent_names(students, {"f1": "Pat Parent"})
+    assert [s.parent_contact_name for s in filled] == ["Pat Parent", "Pat Parent"]
+    assert households_missing_parent_name(filled) == {}
+
+
+def test_tutorbird_parent_name_wins_over_a_typed_one() -> None:
+    students = [
+        _student("s1", "f1", "a@example.test", "From Tutorbird"),
+        _student("s2", "f1", None),
+        _student("s3", "f3", None),
+    ]
+    filled = apply_parent_names(students, {"f1": "Typed Name", "f3": "Other Parent"})
+    assert [s.parent_contact_name for s in filled] == ["From Tutorbird", None, "Other Parent"]
+
+
+def test_no_typed_names_changes_nothing() -> None:
+    students = [_student("s1", "f1", None)]
+    assert apply_parent_names(students, {}) == students
+    assert apply_parent_names(students, {"f1": "   "}) == students
+
+
+def test_parent_names_replaced_once_tutorbird_has_one() -> None:
+    students = [
+        _student("s1", "f1", None, "From Tutorbird"),
+        _student("s2", "f2", None),
+    ]
+    typed = {"f1": "Typed One", "f2": "Typed Two", "gone": "No Such Family"}
+    assert parent_names_replaced(students, typed) == {"f1"}
+    assert parent_names_replaced(students, {}) == set()

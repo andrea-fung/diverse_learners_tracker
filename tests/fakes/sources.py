@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime
 
 from invoice_tracking.domain.models import (
+    Attendance,
     Invoice,
     OutgoingEmail,
     RawCalendarEvent,
@@ -22,9 +23,11 @@ class FakeTutorBirdSource:
         self,
         students: Sequence[Student] = (),
         invoices: Sequence[Invoice] = (),
+        attendance: Sequence[Attendance] = (),
     ) -> None:
         self.students = list(students)
         self.invoices = list(invoices)
+        self.attendance = list(attendance)
 
     @classmethod
     def from_fixtures(cls) -> FakeTutorBirdSource:
@@ -43,12 +46,19 @@ class FakeTutorBirdSource:
     def fetch_invoices(self, since: date | None = None) -> Iterable[Invoice]:
         return [i for i in self.invoices if since is None or i.issued_on >= since]
 
+    def fetch_attendance(self) -> Iterable[Attendance]:
+        return list(self.attendance)
+
 
 class FakeEmailReader:
-    """``EmailReader`` over a fixed list of sent messages."""
+    """``EmailReader`` over a fixed list of sent messages, and of received payment emails."""
 
-    def __init__(self, messages: Sequence[RawEmail] = ()) -> None:
+    def __init__(
+        self, messages: Sequence[RawEmail] = (), payment_emails: Sequence[RawEmail] = ()
+    ) -> None:
         self.messages = list(messages)
+        self.payment_emails = list(payment_emails)
+        self.payment_queries: list[str] = []
 
     @classmethod
     def from_fixtures(cls) -> FakeEmailReader:
@@ -56,6 +66,10 @@ class FakeEmailReader:
 
     def list_sent_messages(self, since: datetime, query: str | None = None) -> Iterable[RawEmail]:
         return [m for m in self.messages if m.sent_at >= since]
+
+    def list_payment_emails(self, since: datetime, query: str) -> Iterable[RawEmail]:
+        self.payment_queries.append(query)
+        return [m for m in self.payment_emails if m.sent_at >= since]
 
     def get_messages(self, message_ids: Iterable[str]) -> list[RawEmail]:
         wanted = set(message_ids)

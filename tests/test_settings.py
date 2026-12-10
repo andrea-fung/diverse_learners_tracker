@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from invoice_tracking.domain.enums import PayPeriodKind
 from invoice_tracking.settings import (
+    REPO_ROOT,
     ConfigError,
     LatenessRules,
     Settings,
     load_config,
     load_invoice_schedules,
     load_matching_rules,
+    load_owner_names,
     load_staff_roster,
 )
 
@@ -41,20 +43,16 @@ def test_secrets_never_appear_in_repr(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_repo_config_files_load(settings: Settings) -> None:
     config = load_config(settings)
     assert config.rules.invoices.reminder_delay_days == 7
-    assert config.rules.staff_payments.pay_period is PayPeriodKind.MONTHLY
+    assert config.rules.staff_payments.amount_tolerance == 1
     assert config.matching.thresholds.accept > config.matching.thresholds.review
     assert len(config.staff_roster()) == 3
     assert config.invoice_schedules().students  # the example lists at least one student
 
 
-def test_semi_monthly_pay_period_loads() -> None:
-    rules = LatenessRules.model_validate({"staff_payments": {"pay_period": "semi-monthly"}})
-    assert rules.staff_payments.pay_period is PayPeriodKind.SEMI_MONTHLY
-
-
-def test_biweekly_pay_period_is_rejected() -> None:
+def test_pay_periods_are_gone() -> None:
+    """Staff pay is a running balance (10 Dec 2026): an old rules file must be updated."""
     with pytest.raises(ValueError, match="pay_period"):
-        LatenessRules.model_validate({"staff_payments": {"pay_period": "biweekly"}})
+        LatenessRules.model_validate({"staff_payments": {"pay_period": "semi-monthly"}})
 
 
 def test_unknown_rule_keys_are_rejected() -> None:
@@ -69,7 +67,7 @@ def test_missing_personal_file_explains_fix(tmp_path: Path) -> None:
 
 def test_invalid_regex_fails_at_load(tmp_path: Path, config_dir: Path) -> None:
     bad = config_dir / "matching_rules.yaml"
-    bad.write_text(bad.read_text().replace(r"\bpaid\s+", r"\bpaid(\s+"), encoding="utf-8")
+    bad.write_text(bad.read_text().replace(r"\binvoices?\b", r"\binvoices?(\b"), encoding="utf-8")
     with pytest.raises(ConfigError, match="invalid regex"):
         load_matching_rules(bad)
 
@@ -97,3 +95,47 @@ def test_currency_defaults_to_cad_and_must_be_a_three_letter_code() -> None:
     assert LatenessRules().currency == "CAD"
     with pytest.raises(ValueError, match="currency"):
         LatenessRules.model_validate({"currency": "cad"})
+
+
+def test_staff_wage_is_optional(tmp_path: Path) -> None:
+    """``hourly_wage`` is optional (docs/PAYMENTS.md section 5.3)."""
+    path = tmp_path / "staff.yaml"
+    path.write_text(
+        "staff:\n"
+        "  - staff_id: s1\n    name: Casey Tutor\n    hourly_wage: 25.50\n"
+        "  - staff_id: s2\n    name: Morgan Teacher\n"
+    )
+    casey, morgan = load_staff_roster(path)
+    assert casey.hourly_wage == Decimal("25.50")
+    assert morgan.hourly_wage is None
+    assert load_owner_names(path) == ()
+
+
+def test_staff_students_are_no_longer_accepted(tmp_path: Path) -> None:
+    """The calendar names the teacher now (9 Dec 2026), so ``students`` was removed."""
+    path = tmp_path / "staff.yaml"
+    path.write_text("staff:\n  - staff_id: s1\n    name: Casey Tutor\n    students: [A B]\n")
+    with pytest.raises(ConfigError, match="students"):
+        load_staff_roster(path)
+
+
+@pytest.mark.parametrize("value", ["Pat Owner", "[1]", '[""]'])
+def test_owner_names_must_be_a_list_of_names(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "staff.yaml"
+    path.write_text(f"owner_names: {value}\nstaff: []\n")
+    with pytest.raises(ConfigError, match="owner_names"):
+        load_owner_names(path)
+
+
+@pytest.mark.parametrize("wage", ["-1", "12.345"])
+def test_staff_wage_must_be_dollars_and_cents(tmp_path: Path, wage: str) -> None:
+    path = tmp_path / "staff.yaml"
+    path.write_text(f"staff:\n  - staff_id: s1\n    name: Casey Tutor\n    hourly_wage: {wage}\n")
+    with pytest.raises(ConfigError, match="hourly_wage"):
+        load_staff_roster(path)
+
+
+def test_example_staff_file_loads() -> None:
+    roster = load_staff_roster(REPO_ROOT / "config" / "staff.example.yaml")
+    assert roster[0].hourly_wage == Decimal("25.00")
+    assert load_owner_names(REPO_ROOT / "config" / "staff.example.yaml") == ("Pat Owner",)

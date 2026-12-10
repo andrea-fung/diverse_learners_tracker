@@ -9,19 +9,20 @@ rows, shown only while there is no database yet.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
 from invoice_tracking.domain.enums import (
     BillingMonth,
     Confidence,
+    FamilyPaymentStatus,
     InvoiceStatus,
-    StaffPaymentStatus,
 )
 from invoice_tracking.domain.households import HouseholdIndex, normalize_email
-from invoice_tracking.domain.models import InvoiceFinding, RawEmail
+from invoice_tracking.domain.models import InvoiceFinding, RawEmail, StaffBalance, StaffWeek
 from invoice_tracking.notifications.templates import name_lookups
 from invoice_tracking.parsers.email_parser import (
     NO_INVOICE_ATTACHMENT,
@@ -32,15 +33,11 @@ from invoice_tracking.parsers.email_parser import (
 from invoice_tracking.ports import Repository
 from invoice_tracking.services.reconciliation import billing_month_for
 
-STATUS_LABELS: dict[InvoiceStatus | StaffPaymentStatus, str] = {
+STATUS_LABELS: dict[InvoiceStatus, str] = {
     InvoiceStatus.DUE: "Due",
     InvoiceStatus.SENT_ON_TIME: "Sent on time",
     InvoiceStatus.SENT_LATE: "Sent late",
     InvoiceStatus.OVERDUE: "Overdue",
-    StaffPaymentStatus.NOT_YET_DUE: "Not yet due",
-    StaffPaymentStatus.PAID_ON_TIME: "Paid on time",
-    StaffPaymentStatus.PAID_LATE: "Paid late",
-    StaffPaymentStatus.OVERDUE: "Overdue",
 }
 
 
@@ -54,15 +51,149 @@ class InvoiceRow:
     status: InvoiceStatus
 
 
+class MatrixCell(StrEnum):
+    """What one cell of the Invoices tab's matrix says (one student, one invoice month)."""
+
+    PAID = "PAID"  # sent, and the family's invoices for that month are paid
+    INVOICED = "INVOICED"  # sent, on time or late; not (fully) paid
+    TODO = "TODO"  # not sent yet: due (grace period) or overdue
+
+
+#: The matrix cell for each invoice status.
+MATRIX_CELLS = {
+    InvoiceStatus.SENT_ON_TIME: MatrixCell.INVOICED,
+    InvoiceStatus.SENT_LATE: MatrixCell.INVOICED,
+    InvoiceStatus.DUE: MatrixCell.TODO,
+    InvoiceStatus.OVERDUE: MatrixCell.TODO,
+}
+
+
 @dataclass(frozen=True, slots=True)
-class StaffRow:
-    staff: str
-    period: str
-    due_on: date
-    paid_on: date | None
-    note: str | None
-    confidence: Confidence | None
-    status: StaffPaymentStatus
+class InvoiceMatrix:
+    """The Invoices tab: one row per student (by name), one column per invoice month
+    (the month billed, oldest first). A cell is ``None`` when that student had no
+    invoice due for that month."""
+
+    months: tuple[date, ...] = ()
+    rows: tuple[tuple[str, tuple[MatrixCell | None, ...]], ...] = ()
+
+
+def invoice_matrix(
+    entries: Iterable[tuple[str, date, InvoiceStatus]],
+    labels: Mapping[str, str],
+    *,
+    max_months: int | None = None,
+    paid: Container[tuple[str, date]] = (),
+) -> InvoiceMatrix:
+    """Build the matrix from ``(student ID, invoice month, status)`` entries. A student
+    with several due dates billing the same month (or in two findings) gets TODO if any
+    of them isn't sent. A sent cell whose ``(student ID, month)`` is in ``paid`` is PAID.
+    Rows are sorted by ``labels[student ID]``. With ``max_months``, only the latest
+    that-many months are shown (``dashboard.matrix_months``), and a student with nothing
+    in them has no row."""
+    cells: dict[str, dict[date, MatrixCell]] = {}
+    for student_id, month, status in entries:
+        cell = MATRIX_CELLS[status]
+        if cell is MatrixCell.INVOICED and (student_id, month) in paid:
+            cell = MatrixCell.PAID
+        row = cells.setdefault(student_id, {})
+        if row.get(month) is not MatrixCell.TODO:
+            row[month] = cell
+    months = tuple(sorted({m for row in cells.values() for m in row}))
+    if max_months is not None:
+        months = months[-max_months:]
+    shown = [sid for sid in cells if any(m in cells[sid] for m in months)]
+    order = sorted(shown, key=lambda sid: (labels.get(sid, sid).casefold(), sid))
+    return InvoiceMatrix(
+        months=months,
+        rows=tuple(
+            (labels.get(sid, sid), tuple(cells[sid].get(m) for m in months)) for sid in order
+        ),
+    )
+
+
+def student_labels(
+    student_ids: Iterable[str], names: Mapping[str, str], family_of: Callable[[str], str]
+) -> dict[str, str]:
+    """A unique row label per student: the name, or "name (family)" when two students
+    share a name."""
+    ids = sorted(set(student_ids))
+    counts: dict[str, int] = {}
+    for sid in ids:
+        name = names.get(sid, sid)
+        counts[name] = counts.get(name, 0) + 1
+    return {
+        sid: names.get(sid, sid)
+        if counts[names.get(sid, sid)] == 1
+        else f"{names.get(sid, sid)} ({family_of(sid)})"
+        for sid in ids
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class StaffCell:
+    """One staff member's week: what the lessons are worth, and whether all are paid.
+    ``detail`` is the hover text (hours, and what's unpaid)."""
+
+    text: str
+    paid: bool
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class StaffMatrix:
+    """The Staff payments tab: one row per staff member (by name), one column per week
+    (its Monday, oldest first) from the first week anyone taught to the current week.
+    A cell is None when they taught nothing that week."""
+
+    weeks: tuple[date, ...] = ()
+    rows: tuple[tuple[str, tuple[StaffCell | None, ...]], ...] = ()
+
+
+def money(cents: int | None) -> str:
+    """``123456`` -> ``"$1,234.56"``; None -> ``"wage not set"``."""
+    return "wage not set" if cents is None else f"${cents / 100:,.2f}"
+
+
+def staff_cell(week: StaffWeek) -> StaffCell:
+    hours = f"{week.minutes / 60:.2f} h"
+    if week.owed_cents is None:
+        return StaffCell(hours, paid=False, detail=f"{hours}, wage not set")
+    if week.paid:
+        detail = f"{hours}, paid"
+    elif week.unpaid_cents < week.owed_cents:
+        detail = f"{hours}, {money(week.unpaid_cents)} still unpaid"
+    else:
+        detail = f"{hours}, unpaid"
+    return StaffCell(money(week.owed_cents), paid=week.paid, detail=detail)
+
+
+def staff_matrix(
+    balances: Sequence[StaffBalance],
+    names: Mapping[str, str],
+    today: date,
+    *,
+    max_weeks: int | None = None,
+) -> StaffMatrix:
+    """Staff down (by name), weeks across: every Monday from the first week anyone
+    taught to the week holding ``today``. With ``max_weeks`` (``dashboard.staff_weeks``),
+    only the latest that-many weeks, and a staff member with no lessons in them has no
+    row."""
+    taught = [b for b in balances if b.weeks]
+    if not taught:
+        return StaffMatrix()
+    first = min(w.week_start for b in taught for w in b.weeks)
+    last = max(today - timedelta(days=today.weekday()), first)
+    weeks = tuple(first + timedelta(weeks=n) for n in range((last - first).days // 7 + 1))
+    if max_weeks is not None:
+        weeks = weeks[-max_weeks:]
+    rows = []
+    for b in sorted(taught, key=lambda b: names.get(b.staff_id, b.staff_id).casefold()):
+        by_week = {w.week_start: staff_cell(w) for w in b.weeks}
+        if not any(w in by_week for w in weeks):
+            continue
+        rows.append((names.get(b.staff_id, b.staff_id), tuple(by_week.get(w) for w in weeks)))
+    return StaffMatrix(weeks=weeks, rows=tuple(rows))
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +238,33 @@ class ReviewRow:
     guessed_month: date | None = None
     #: "No invoice attached": the months the email names (subject), if any.
     known_months: tuple[date, ...] = ()
+    #: "Which staff member taught this?": when the lesson started and how long it was
+    #: (``source_text`` is the lesson's title).
+    lesson_starts_at: datetime | None = None
+    lesson_minutes: int | None = None
+    #: "Staff payment" and the payer kinds: the deposit date (``source_text`` is the
+    #: email subject).
+    payment_on: date | None = None
+    #: "Payer not on file" / "Payer matches several families": who sent it, how much
+    #: (cents), and for several families the households their name matched.
+    payer_name: str | None = None
+    payment_cents: int | None = None
+    payer_candidates: tuple[str, ...] = ()
+    #: "Cash/cheque payment": the invoice month, and when its invoice was first sent
+    #: (``proposed_id`` is the household, ``source_text`` its students).
+    invoice_month: date | None = None
+    invoice_sent_on: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CashPaidRow:
+    """A cash/cheque family's month marked Paid, listed under "Paid by hand" so a
+    mistake can be undone."""
+
+    household_id: str
+    family: str
+    billing_month: date
+    marked_on: date
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +301,14 @@ class StudentOption:
 
 
 @dataclass(frozen=True, slots=True)
+class StaffOption:
+    """One entry of the "which staff member taught this?" drop-down."""
+
+    staff_id: str
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
 class EmailCheckRow:
     """An invoice email that was short and whose gap is still open (rule 5), until the
     manager marks it "Resolved"."""
@@ -159,9 +325,9 @@ class EmailCheckRow:
 class SummaryTiles:
     invoices_past_due: int
     invoices_overdue: int
-    staff_due: int
-    staff_paid: int
-    staff_overdue: int
+    #: Staff pay still owed, in total, and how many staff it's owed to.
+    staff_owed_cents: int
+    staff_owed_to: int
     review_pending: int
     last_sync_at: datetime | None
 
@@ -170,29 +336,30 @@ class SummaryTiles:
 class DashboardData:
     summary: SummaryTiles
     invoices: Sequence[InvoiceRow] = field(default_factory=tuple)
-    staff: Sequence[StaffRow] = field(default_factory=tuple)
+    invoice_matrix: InvoiceMatrix = field(default_factory=InvoiceMatrix)
+    staff: StaffMatrix = field(default_factory=StaffMatrix)
     review: Sequence[ReviewRow] = field(default_factory=tuple)
     short_emails: Sequence[EmailCheckRow] = field(default_factory=tuple)
+    cash_paid: Sequence[CashPaidRow] = field(default_factory=tuple)
     parents: Sequence[ParentOption] = field(default_factory=tuple)
     students: Sequence[StudentOption] = field(default_factory=tuple)
+    staff_options: Sequence[StaffOption] = field(default_factory=tuple)
     is_placeholder: bool = False
 
 
 def summarize(
     invoices: Sequence[InvoiceRow],
-    staff: Sequence[StaffRow],
+    staff: Sequence[StaffBalance],
     review: Sequence[ReviewRow],
     last_sync_at: datetime | None,
 ) -> SummaryTiles:
     """Count rows into the summary tiles. "Past due" counts every invoice row except
-    DUE (still in its grace period), and every staff row that is not NOT_YET_DUE."""
-    paid = {StaffPaymentStatus.PAID_ON_TIME, StaffPaymentStatus.PAID_LATE}
+    DUE (still in its grace period). Staff: the unpaid lessons of everyone owed."""
     return SummaryTiles(
         invoices_past_due=sum(r.status is not InvoiceStatus.DUE for r in invoices),
         invoices_overdue=sum(r.status is InvoiceStatus.OVERDUE for r in invoices),
-        staff_due=sum(r.status is not StaffPaymentStatus.NOT_YET_DUE for r in staff),
-        staff_paid=sum(r.status in paid for r in staff),
-        staff_overdue=sum(r.status is StaffPaymentStatus.OVERDUE for r in staff),
+        staff_owed_cents=sum(b.unpaid_cents for b in staff),
+        staff_owed_to=sum(b.unpaid_cents > 0 for b in staff),
         review_pending=len(review),
         last_sync_at=last_sync_at,
     )
@@ -201,6 +368,23 @@ def summarize(
 #: Order of the Invoices tab: what needs action first.
 #: Only these appear in the Invoices table (what still needs sending), in this order.
 _INVOICE_TABLE_STATUSES = {InvoiceStatus.OVERDUE: 0, InvoiceStatus.DUE: 1}
+
+#: The review label of a lesson whose teacher isn't known (docs/PAYMENTS.md section 5.3).
+LESSON_KIND = "Which staff member taught this?"
+#: The review labels of a family e-transfer whose family isn't known (section 6.2).
+PAYER_NOT_ON_FILE_KIND = "Payer not on file"
+PAYER_SEVERAL_KIND = "Payer matches several families"
+#: A family with no parent's name in TutorBird.
+PARENT_NAME_KIND = "Parent name missing"
+#: Has a cash/cheque family paid this month's invoice? (docs/PAYMENTS.md section 8)
+CASH_PAYMENT_KIND = "Cash/cheque payment"
+#: Added to the Invoices matrix row of a student whose family pays by cash or cheque.
+CASH_MARK = " (cash/cheque)"
+
+#: Review kinds whose ``source_id`` doesn't name an email after the first ":".
+_NOT_EMAIL_KINDS = frozenset(
+    {"staff_payment", "family_payment", "lesson", "parent_name", "cash_payment"}
+)
 
 #: Review item labels, by the kind of row it is about and the rule that sent it to review.
 _REVIEW_KINDS = {
@@ -212,6 +396,11 @@ _REVIEW_KINDS = {
     ("invoice_email", None): "Invoice email",
     ("invoice_months", None): "Months guessed from send date",
     ("staff_payment", None): "Staff payment",
+    ("lesson", None): LESSON_KIND,
+    ("family_payment", "payer_several_families"): PAYER_SEVERAL_KIND,
+    ("family_payment", None): PAYER_NOT_ON_FILE_KIND,
+    ("parent_name", None): PARENT_NAME_KIND,
+    ("cash_payment", None): CASH_PAYMENT_KIND,
 }
 
 
@@ -219,12 +408,25 @@ def load_dashboard_data(
     repository: Repository,
     *,
     billing_month: BillingMonth = BillingMonth.PREVIOUS,
+    matrix_months: int | None = None,
+    first_month: date | None = None,
+    staff_weeks: int | None = None,
+    today: date | None = None,
+    cash_families: Sequence[str] = (),
 ) -> DashboardData:
     """Build the view model from findings, students, staff, email checks, review items
     Reads only; nothing is recomputed here (that is ``reconcile``).
     ``billing_month`` (``invoices.billing_month`` in rules.yaml) turns a due date into
-    the month of the invoice that is due."""
+    the month of the invoice that is due. ``matrix_months`` (``dashboard.matrix_months``)
+    limits the Invoices matrix to the latest that-many months. ``first_month``
+    (``dashboard.first_month``) hides invoice months before it everywhere on the
+    dashboard: matrix, table and tiles. ``cash_families`` (``payment_method.yaml``):
+    TutorBird family IDs of the families who pay by cash or cheque."""
     students = repository.list_students()
+    index = HouseholdIndex.build(students)
+    households = index.group(students) if students else {}
+    cash_households = {h for f in cash_families if (h := index.household_for_family(f)) is not None}
+    cash_marks = repository.list_cash_payments()
     student_names, parent_names = name_lookups(students)
     staff_names = {s.staff_id: s.name for s in repository.list_staff()}
 
@@ -238,6 +440,16 @@ def load_dashboard_data(
         return ", ".join(student_names.get(s, s) for s in ids)
 
     findings = repository.list_invoice_findings()
+    first_sent: dict[tuple[str, date], date] = {}
+    for f in findings:
+        if f.sent_on is not None:
+            key = (f.family_id, billing_month_for(f.scheduled_on, billing_month))
+            first_sent[key] = min(first_sent.get(key, f.sent_on), f.sent_on)
+    if first_month is not None:
+        floor = first_month.replace(day=1)
+        findings = [
+            f for f in findings if billing_month_for(f.scheduled_on, billing_month) >= floor
+        ]
 
     def invoice_row(f: InvoiceFinding) -> InvoiceRow:
         return InvoiceRow(
@@ -248,6 +460,38 @@ def load_dashboard_data(
         )
 
     all_invoice_rows = tuple(invoice_row(f) for f in findings)  # for the summary tiles
+    # The Invoices tab: every student x invoice month, sent or not.
+    family_of_student = {sid: f.family_id for f in findings for sid in f.student_ids}
+    students_of_household: dict[str, list[str]] = {}
+    for sid, household in family_of_student.items():
+        students_of_household.setdefault(household, []).append(sid)
+    labels = student_labels(
+        family_of_student,
+        student_names,
+        lambda sid: family(family_of_student[sid], [sid]),
+    )
+    for sid, household in family_of_student.items():
+        if household in cash_households:
+            labels[sid] += CASH_MARK
+    paid_months = {
+        (f.family_id, f.billing_month)
+        for f in repository.list_family_payment_findings()
+        if f.status is FamilyPaymentStatus.PAID
+    } | {(p.household_id, p.billing_month) for p in cash_marks}
+    matrix = invoice_matrix(
+        (
+            (sid, billing_month_for(f.scheduled_on, billing_month), f.status)
+            for f in findings
+            for sid in f.student_ids
+        ),
+        labels,
+        max_months=matrix_months,
+        paid={
+            (sid, month)
+            for household, month in paid_months
+            for sid in students_of_household.get(household, ())
+        },
+    )
     # The table: only what still needs sending (Overdue, Due), sorted by status, then
     # student name, then invoice month (oldest first).
     invoices = tuple(
@@ -261,19 +505,8 @@ def load_dashboard_data(
             ),
         )
     )
-    staff_findings = repository.list_staff_payment_findings()
-    staff = tuple(
-        StaffRow(
-            staff=staff_names.get(s.staff_id, s.staff_id),
-            period=f"{s.period_start:%B %Y}",
-            due_on=s.due_on,
-            paid_on=s.paid_on,
-            note=None,
-            confidence=None,
-            status=s.status,
-        )
-        for s in staff_findings
-    )
+    balances = repository.list_staff_balances()
+    staff = staff_matrix(balances, staff_names, today or date.today(), max_weeks=staff_weeks)
 
     def proposed(kind: str, target: str | None) -> str | None:
         if target is None:
@@ -282,7 +515,9 @@ def load_dashboard_data(
             return student_names.get(target, target)
         if kind == "staff_payment":
             return staff_names.get(target, target)
-        return family(target)
+        if kind == "parent_name":
+            return None  # the family has no name to suggest
+        return family(target, [s.student_id for s in households.get(target, ())])
 
     review = []
     pending = sorted(repository.list_review_items(), key=lambda i: i.review_id)  # pending only
@@ -291,10 +526,24 @@ def load_dashboard_data(
     for item in pending:
         groups.setdefault(item.issue_key or item.review_id, []).append(item.review_id)
         kind, _, rest = item.source.source_id.partition(":")
-        if kind != "staff_payment" and rest:
+        if kind not in _NOT_EMAIL_KINDS and rest:
             message_of[item.review_id] = rest.split(":", 1)[0]
     stored = repository.get_sent_emails(message_of.values())
-    index = HouseholdIndex.build(students)
+    payment_of = (
+        {p.email_message_id: p for p in repository.list_staff_payments(accepted_only=False)}
+        if any(i.source.source_id.startswith("staff_payment:") for i in pending)
+        else {}
+    )
+    family_payment_of = (
+        {p.email_message_id: p for p in repository.list_family_payments(accepted_only=False)}
+        if any(i.source.source_id.startswith("family_payment:") for i in pending)
+        else {}
+    )
+    lesson_of = (
+        {x.event_id: x for x in repository.list_lessons(accepted_only=False)}
+        if any(i.source.source_id.startswith("lesson:") for i in pending)
+        else {}
+    )
     all_events = repository.list_invoice_sent_events(accepted_only=False)
     household_of_message = {
         e.email_message_id: e.match.target_id for e in all_events if e.match.target_id
@@ -333,9 +582,15 @@ def load_dashboard_data(
         group = groups[item.issue_key or item.review_id]
         if group[0] != item.review_id or item.review_id in linked_ids:
             continue  # an identical issue already has its row, or it's in a recipient card
-        kind = item.source.source_id.split(":", 1)[0]
+        kind, _, rest = item.source.source_id.partition(":")
         label = _REVIEW_KINDS.get((kind, item.match.rule_id)) or _REVIEW_KINDS.get(
             (kind, None), "Review"
+        )
+        lesson = lesson_of.get(rest) if kind == "lesson" else None
+        payment = payment_of.get(rest) if kind == "staff_payment" else None
+        family_payment = family_payment_of.get(rest) if kind == "family_payment" else None
+        cash_month = (
+            date.fromisoformat(rest.rsplit(":", 1)[1] + "-01") if kind == "cash_payment" else None
         )
         review.append(
             ReviewRow(
@@ -346,6 +601,22 @@ def load_dashboard_data(
                 proposed_id=item.match.target_id,
                 confidence=item.match.confidence,
                 count=len(group),
+                lesson_starts_at=lesson.starts_at if lesson else None,
+                lesson_minutes=lesson.minutes if lesson else None,
+                payment_on=(
+                    payment.paid_on
+                    if payment
+                    else family_payment.paid_on
+                    if family_payment
+                    else None
+                ),
+                payer_name=family_payment.payer_name if family_payment else None,
+                payment_cents=family_payment.amount_cents if family_payment else None,
+                payer_candidates=family_payment.candidates if family_payment else (),
+                invoice_month=cash_month,
+                invoice_sent_on=(
+                    first_sent.get((item.match.target_id or "", cash_month)) if cash_month else None
+                ),
                 emails=_previews(
                     stored[message_of[rid]] for rid in group if message_of.get(rid) in stored
                 ),
@@ -402,7 +673,17 @@ def load_dashboard_data(
     )
 
     review_rows = tuple(review)
-    households = index.group(students) if students else {}
+    cash_paid = tuple(
+        CashPaidRow(
+            household_id=p.household_id,
+            family=family(
+                p.household_id, [s.student_id for s in households.get(p.household_id, ())]
+            ),
+            billing_month=p.billing_month,
+            marked_on=p.marked_on,
+        )
+        for p in sorted(cash_marks, key=lambda p: (p.billing_month, p.household_id), reverse=True)
+    )
     parents = tuple(
         sorted(
             (
@@ -431,13 +712,21 @@ def load_dashboard_data(
         )
     )
     return DashboardData(
-        summary=summarize(all_invoice_rows, staff, review_rows, repository.get_last_sync_at()),
+        summary=summarize(all_invoice_rows, balances, review_rows, repository.get_last_sync_at()),
         invoices=invoices,
+        invoice_matrix=matrix,
         staff=staff,
         review=review_rows,
         short_emails=short_emails,
+        cash_paid=cash_paid,
         parents=parents,
         students=student_options,
+        staff_options=tuple(
+            sorted(
+                (StaffOption(staff_id=sid, label=name) for sid, name in staff_names.items()),
+                key=lambda o: o.label.casefold(),
+            )
+        ),
     )
 
 
@@ -523,30 +812,56 @@ def placeholder_data(today: date) -> DashboardData:
         InvoiceRow("Alex, Jamie", "October 2026", d - timedelta(days=4), InvoiceStatus.OVERDUE),
         InvoiceRow("Alex, Jamie", "November 2026", None, InvoiceStatus.DUE),
     )  # fmt: skip
-    staff = (
-        StaffRow(
-            "Casey Tutor", "October", d - timedelta(days=5), d - timedelta(days=8),
-            "paid Casey", Confidence.HIGH, StaffPaymentStatus.PAID_ON_TIME,
+
+    def week(monday: date, minutes: int, owed: int | None, unpaid: int = 0) -> StaffWeek:
+        return StaffWeek(week_start=monday, minutes=minutes, owed_cents=owed, unpaid_cents=unpaid)
+
+    nov2, nov9, nov16 = date(2026, 11, 2), date(2026, 11, 9), date(2026, 11, 16)
+    balances = (
+        StaffBalance(
+            staff_id="Casey Tutor",
+            weeks=(week(nov2, 240, 12000), week(nov9, 240, 12000), week(nov16, 240, 12000)),
         ),
-        StaffRow(
-            "Morgan Teacher", "October", d - timedelta(days=5), None,
-            None, None, StaffPaymentStatus.OVERDUE,
+        StaffBalance(
+            staff_id="Morgan Teacher",
+            weeks=(week(nov2, 180, 9000), week(nov9, 120, 6000, 3000)),
         ),
-        StaffRow(
-            "Sam Instructor", "November", d + timedelta(days=25), None,
-            None, None, StaffPaymentStatus.NOT_YET_DUE,
-        ),
-    )  # fmt: skip
+        StaffBalance(staff_id="Sam Instructor", weeks=(week(nov16, 180, None),)),
+    )
+    staff = staff_matrix(balances, {}, nov16)
     review = (
-        ReviewRow("rv-1", "Staff payment", "staff member paid", None, Confidence.LOW),
+        ReviewRow(
+            "rv-1",
+            LESSON_KIND,
+            "Alex Example (Lesson with Robin New)",
+            None,
+            Confidence.LOW,
+            lesson_starts_at=datetime(2026, 11, 3, 21, 0, tzinfo=UTC),
+            lesson_minutes=60,
+        ),
         ReviewRow(
             "rv-2", "Invoice sent", "Invoices for November", "Example Family", Confidence.LOW
         ),
     )
     last_sync = datetime.now(UTC) - timedelta(hours=3)
     return DashboardData(
-        summary=summarize(invoices, staff, review, last_sync),
+        summary=summarize(invoices, balances, review, last_sync),
         invoices=invoices,
+        invoice_matrix=invoice_matrix(
+            (
+                ("alex", date(2026, 8, 1), InvoiceStatus.SENT_ON_TIME),
+                ("alex", date(2026, 9, 1), InvoiceStatus.SENT_ON_TIME),
+                ("alex", date(2026, 10, 1), InvoiceStatus.OVERDUE),
+                ("alex", date(2026, 11, 1), InvoiceStatus.DUE),
+                ("jamie", date(2026, 9, 1), InvoiceStatus.SENT_ON_TIME),
+                ("jamie", date(2026, 10, 1), InvoiceStatus.OVERDUE),
+                ("jamie", date(2026, 11, 1), InvoiceStatus.DUE),
+                ("jordan", date(2026, 8, 1), InvoiceStatus.SENT_LATE),
+                ("jordan", date(2026, 9, 1), InvoiceStatus.SENT_LATE),
+                ("jordan", date(2026, 10, 1), InvoiceStatus.SENT_ON_TIME),
+            ),
+            {"alex": "Alex", "jamie": "Jamie", "jordan": "Jordan"},
+        ),
         staff=staff,
         review=review,
         is_placeholder=True,

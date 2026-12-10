@@ -9,23 +9,6 @@ thresholds:
   accept: 0.85
   review: 0.60
 
-calendar:
-  # Patterns that mark a calendar event as a staff payment note.
-  # The (?P<name>...) group, if present, is fuzzy-matched against the staff roster.
-  staff_paid_patterns:
-    - id: paid_name
-      pattern: '\bpaid\s+(?P<name>[A-Za-z][A-Za-z .''-]{1,40})'
-    - id: name_paid
-      pattern: '(?P<name>[A-Za-z][A-Za-z .''-]{1,40}?)\s+(?:was\s+)?paid\b'
-    - id: payment_to_name
-      pattern: '\bpayment\s+(?:to|for)\s+(?P<name>[A-Za-z][A-Za-z .''-]{1,40})'
-  # Notes that say someone was paid without naming them. These always go to review.
-  generic_paid_phrases:
-    - id: generic_staff_paid
-      pattern: '\bstaff(?:\s+member)?s?\s+paid\b'
-    - id: generic_paid_tutors
-      pattern: '\b(?:paid|pay)\s+(?:all\s+)?(?:tutors|teachers|staff)\b'
-
 email:
   # How a sent email is treated (docs/adr/0014):
   #   - has an invoice attachment (invoice_attachment_patterns)  -> invoice email,
@@ -61,3 +44,23 @@ email:
   invoice_attachment_name_patterns:
     - id: invoice_to_student_month
       pattern: '^[\s_-]*invoice\s+(?:to\s+)?(?P<name>[^_]+?)\s*_\s*(?P<month>[a-z]+)\.?\s*(?P<year>\d{4})?\s*(?:\(\d+\))?\.pdf$'
+
+payments:
+  # Received Interac e-transfer emails: families' payments and the bank's confirmations
+  # of staff pay (docs/PAYMENTS.md sections 3 and 4). Checked on real mail, 9 Dec 2026:
+  # this search finds every payment email; the patterns below tell them apart.
+  query: '-in:sent from:payments.interac.ca'
+  # A From display name equal to one of these is the bank: its emails confirm staff
+  # pay. Every other sender is a family's payer, named by the From display name.
+  staff_bank_senders: ["Beem Credit Union"]
+  # Each pattern needs (?P<amount>...) and (?P<name>...). Amounts can have a comma
+  # ($1,234.56). An Interac email matching none of these isn't a payment.
+  staff_subjects:
+    - id: staff_deposited
+      pattern: '^Interac e-Transfer: Your \$(?P<amount>[\d,]+\.\d{2}) transfer to (?P<name>.+?) has been successfully deposited'
+  family_subjects:
+    - id: family_auto_deposited
+      pattern: '^Interac e-Transfer: You.ve received \$(?P<amount>[\d,]+\.\d{2}) from (?P<name>.+?) and it has been automatically deposited'
+    - id: family_claim
+      # Not auto-deposited: the transfer is still to be claimed.
+      pattern: '^Interac e-Transfer: (?P<name>.+?) sent you \$(?P<amount>[\d,]+\.\d{2})\. Claim your deposit'

@@ -25,6 +25,8 @@ from __future__ import annotations
 import os
 import shutil
 from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -33,7 +35,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from invoice_tracking.domain.enums import BillingMonth, PayPeriodKind, Source
+from invoice_tracking.domain.enums import BillingMonth, Source
 from invoice_tracking.domain.models import SourceRef, Staff
 from invoice_tracking.domain.schedules import InvoiceScheduleBook
 from invoice_tracking.matching.rules import MatchingRules
@@ -49,6 +51,7 @@ __all__ = [
     "load_config",
     "load_invoice_schedules",
     "load_matching_rules",
+    "load_owner_names",
     "load_rules",
     "load_staff_roster",
     "logs_dir",
@@ -128,6 +131,7 @@ class Settings(BaseSettings):
     zapier_client_secret: SecretStr | None = None
     zapier_table_invoices: str | None = None
     zapier_table_students: str | None = None
+    zapier_table_attendance: str | None = None  # optional (absent lessons, PAYMENTS.md 5.3)
     zapier_bridge_dir: Path = Path("bridges/zapier_tables")
 
     # Gmail: one token for reading sent mail and sending reminders to yourself
@@ -136,7 +140,9 @@ class Settings(BaseSettings):
     gmail_token: Path = Path("secrets/gmail_token.json")
 
     # macOS Calendar via EventKit (docs/adr/0009).
-    calendar_names: list[str] = Field(default_factory=lambda: ["Personal"])
+    #: Calendars holding the TutorBird lessons (docs/PAYMENTS.md section 5.3). Empty:
+    #: the sync skips the calendar.
+    calendar_names: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _resolve_paths(self) -> Self:
@@ -167,6 +173,7 @@ DEFAULT_CONFIG_FILES = (
     ("matching_rules.yaml", "matching_rules.yaml"),
     ("invoice_schedules.example.yaml", "invoice_schedules.yaml"),
     ("staff.example.yaml", "staff.yaml"),
+    ("payment_method.example.yaml", "payment_method.yaml"),
 )
 
 
@@ -235,19 +242,58 @@ class InvoiceRules(_RulesModel):
     #: October invoice) or ``same``. Used to match named attachments (docs/adr/0014).
     billing_month: BillingMonth = BillingMonth.PREVIOUS
     re_remind_after_days: int | None = Field(default=None, ge=1)
+    #: Family payments: an invoice paid within this much counts as paid in full
+    #: (docs/PAYMENTS.md section 6.3).
+    payment_tolerance: Decimal = Field(default=Decimal("1.00"), ge=0, decimal_places=2)
+    #: From this billing month on (the day is ignored), a student is only expected to
+    #: get an invoice for a month they had a billable lesson in (the synced calendar):
+    #: taught, or absent without notice. A month with no lessons at all in the calendar (not synced)
+    #: falls back to the schedule alone. None = the schedule alone, always.
+    lessons_from: date | None = None
 
 
 class StaffPaymentRules(_RulesModel):
-    """When a staff member's pay for a period counts as late."""
+    """How closely payments must match what staff are owed (docs/PAYMENTS.md section 5).
+    Pay is a running balance, not periods (decided 10 Dec 2026)."""
 
-    pay_period: PayPeriodKind = PayPeriodKind.MONTHLY
-    due_days_after_period_end: int = Field(default=7, ge=0)
+    #: A balance within this much of zero counts as fully paid (rounding).
+    amount_tolerance: Decimal = Field(default=Decimal("1.00"), ge=0, decimal_places=2)
+    #: Lessons charged for more (or less) than their length: ``{lesson minutes: minutes
+    #: charged}``, e.g. ``{50: 60}``: a 50-minute lesson is paid as an hour. Any other
+    #: length is charged as it is.
+    charged_minutes: dict[int, int] = Field(default_factory=dict)
+
+    def minutes_charged(self, minutes: int) -> int:
+        """What a lesson of ``minutes`` is paid as."""
+        return self.charged_minutes.get(minutes, minutes)
 
 
 class ReconciliationRules(_RulesModel):
-    """Scope of a reconcile run."""
+    """Scope of a reconcile run: due dates from ``today - lookback_days`` (but never
+    before ``start_on``) to today. The first sync reads Gmail this far back too."""
 
-    lookback_days: int = Field(default=120, ge=1)
+    #: 184 days always holds 6 monthly due dates, whatever the day of the month.
+    lookback_days: int = Field(default=184, ge=1)
+    #: No due date before this one is tracked: the tracker has no emails from before it,
+    #: so earlier invoices would show as not sent. None = no floor.
+    start_on: date | None = None
+
+    def window_start(self, today: date) -> date:
+        """The first due date a reconcile on ``today`` tracks."""
+        start = today - timedelta(days=self.lookback_days)
+        return max(start, self.start_on) if self.start_on else start
+
+
+class DashboardRules(_RulesModel):
+    """What the dashboard shows."""
+
+    #: The Invoices matrix shows at most this many invoice months, the latest ones.
+    matrix_months: int = Field(default=6, ge=1)
+    #: The Staff payments matrix shows at most this many weeks, the latest ones.
+    staff_weeks: int = Field(default=12, ge=1)
+    #: No invoice month before this one is shown (matrix, table, tiles); the day is
+    #: ignored. Reconcile and reminders are unaffected. None = show every month.
+    first_month: date | None = None
 
 
 class LatenessRules(_RulesModel):
@@ -258,6 +304,7 @@ class LatenessRules(_RulesModel):
     invoices: InvoiceRules = InvoiceRules()
     staff_payments: StaffPaymentRules = StaffPaymentRules()
     reconciliation: ReconciliationRules = ReconciliationRules()
+    dashboard: DashboardRules = DashboardRules()
 
 
 # --------------------------------------------------------------------------- loaders
@@ -320,6 +367,36 @@ def load_staff_roster(path: Path) -> tuple[Staff, ...]:
     return roster
 
 
+def load_owner_names(path: Path) -> tuple[str, ...]:
+    """The owner's name(s) from ``staff.yaml`` ``owner_names``: lessons naming the owner
+    aren't paid through the tracker (docs/PAYMENTS.md section 5.3). Empty if not set."""
+    data = _read_yaml(path, hint=_personal_file_hint(path))
+    names = data.get("owner_names") or []
+    if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+        raise ConfigError(f"owner_names in {path} must be a list of names")
+    return tuple(n.strip() for n in names)
+
+
+def load_cash_families(path: Path) -> tuple[str, ...]:
+    """TutorBird family IDs from ``payment_method.yaml`` ``cash_or_cheque``: families
+    who pay by cash or cheque (docs/PAYMENTS.md section 7). Empty if the file is
+    missing (everyone pays by e-transfer) or the list is empty."""
+    if not path.is_file():
+        return ()
+    data = _read_yaml(path)
+    entries = data.get("cash_or_cheque") or []
+    if not isinstance(entries, list):
+        raise ConfigError(f"cash_or_cheque in {path} must be a list")
+    ids: list[str] = []
+    for entry in entries:
+        family_id = entry.get("family_id") if isinstance(entry, dict) else None
+        if not isinstance(family_id, str) or not family_id.strip():
+            raise ConfigError(f"every cash_or_cheque entry in {path} needs a family_id")
+        if family_id.strip() not in ids:
+            ids.append(family_id.strip())
+    return tuple(ids)
+
+
 def staff_source_ref(staff_id: str) -> SourceRef:
     """Natural key for a staff member defined in config."""
     return SourceRef(source=Source.CONFIG, source_id=f"{STAFF_SOURCE_ID}#{staff_id}")
@@ -351,6 +428,18 @@ class AppConfig:
     def staff_roster(self) -> tuple[Staff, ...]:
         """Load the personal staff roster (needed by calendar parsing and reconcile)."""
         return load_staff_roster(self.staff_roster_path)
+
+    def owner_names(self) -> tuple[str, ...]:
+        """The owner's name(s) from ``staff.yaml`` (their lessons aren't paid here)."""
+        return load_owner_names(self.staff_roster_path)
+
+    @property
+    def payment_method_path(self) -> Path:
+        return self.settings.config_dir / "payment_method.yaml"
+
+    def cash_families(self) -> tuple[str, ...]:
+        """TutorBird family IDs of the families who pay by cash or cheque."""
+        return load_cash_families(self.payment_method_path)
 
 
 def load_config(settings: Settings | None = None) -> AppConfig:

@@ -21,6 +21,7 @@ DEFAULT_CONFIG = [
     "matching_rules.yaml",
     "invoice_schedules.example.yaml",
     "staff.example.yaml",
+    "payment_method.example.yaml",
 ]
 #: Parts of the package the window never uses: the CLI, and Gmail and Calendar (run from
 #: the CLI). Left out of the app and its analysis.

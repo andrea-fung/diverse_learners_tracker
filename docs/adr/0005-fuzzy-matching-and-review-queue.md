@@ -9,6 +9,12 @@ Calendar notes ("paid Casey", "Mo paid - Oct", "staff member paid") and invoice
 emails ("Statement for Jordon attached") are messy. Calendar notes are the *only*
 record of staff payments, so a wrong silent match means a wrong "paid" status.
 
+*Updated 9–10 Dec 2026:* calendar "paid" notes were never built; payments come from
+e-transfer emails instead ([ADR 0016](0016-payments-from-interac-email-headers.md)). The
+same rule applies there: payer names, staff names in
+Beem subjects and students in lesson events are matched here, and anything uncertain
+goes to the review queue.
+
 ## Decision
 
 - All matching logic lives in `matching/`. All patterns and thresholds live in

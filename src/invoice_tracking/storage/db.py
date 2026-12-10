@@ -18,7 +18,7 @@ from typing import Any, cast
 
 from sqlalchemy import Engine, create_engine, event, text
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 18
 
 
 def _v2_review_issue_keys(raw: sqlite3.Connection) -> None:
@@ -35,12 +35,69 @@ def _add_column(raw: sqlite3.Connection, table: str, column: str, kind: str) -> 
         raw.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
+def _has_table(raw: sqlite3.Connection, table: str) -> bool:
+    found = raw.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,))
+    return found.fetchone() is not None
+
+
 def _v3_sent_emails(raw: sqlite3.Connection) -> None:
     """v2 -> v3: the ``sent_emails`` table is created by schema.sql; nothing to alter."""
 
 
 def _v4_address_notes(raw: sqlite3.Connection) -> None:
     """v3 -> v4: the ``address_notes`` table is created by schema.sql."""
+
+
+def _v10_staff_payments(raw: sqlite3.Connection) -> None:
+    """v9 -> v10: staff payments come from bank emails, not calendar notes. The old
+    ``staff_payments`` table was never filled (the notes parser was never built), so it
+    is replaced; its pending review items, if any, are left to the sync's cleanup.
+    Findings gain hours, owed, paid, credit and payment dates (until v15 drops them)."""
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(staff_payments)")}
+    if "calendar_event_id" in columns:
+        raw.execute("DROP TABLE staff_payments")
+        raw.execute("DROP INDEX IF EXISTS ix_staff_payments_staff")
+        raw.executescript(_schema_sql())  # recreates it, with its index
+    for column, kind in (
+        ("minutes", "INTEGER NOT NULL DEFAULT 0"),
+        ("owed_cents", "INTEGER"),
+        ("paid_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("credit_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("paid_dates_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
+        if _has_table(raw, "staff_payment_findings"):
+            _add_column(raw, "staff_payment_findings", column, kind)
+
+
+def _v15_staff_balances(raw: sqlite3.Connection) -> None:
+    """v14 -> v15: staff pay is a running balance (``staff_balances``, created by
+    schema.sql); the period findings, recomputed on every reconcile, are dropped."""
+    raw.execute("DROP TABLE IF EXISTS staff_payment_findings")
+
+
+def _v16_staff_weeks(raw: sqlite3.Connection) -> None:
+    """v15 -> v16: staff balances keep weekly totals instead of unpaid lessons. The
+    table is rebuilt (balances are recomputed on every reconcile)."""
+    raw.execute("DROP TABLE IF EXISTS staff_balances")
+    raw.executescript(_schema_sql())
+
+
+def _v18_cash_marks(raw: sqlite3.Connection) -> None:
+    """v17 -> v18: a cash/cheque mark keeps only the day it was clicked (``marked_on``);
+    the date received and the method are no longer asked. Rebuilds a table made with
+    the first v17 layout, keeping its marks (their date received becomes ``marked_on``)."""
+    if not _has_table(raw, "cash_payments"):
+        return
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(cash_payments)")}
+    if "marked_on" in columns:
+        return
+    raw.execute("ALTER TABLE cash_payments RENAME TO cash_payments_v17")
+    raw.executescript(_schema_sql())
+    raw.execute(
+        "INSERT INTO cash_payments (household_id, billing_month, marked_on) "
+        "SELECT household_id, billing_month, paid_on FROM cash_payments_v17"
+    )
+    raw.execute("DROP TABLE cash_payments_v17")
 
 
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
@@ -51,6 +108,21 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     6: lambda raw: _add_column(raw, "invoice_month_corrections", "invoices", "INTEGER"),
     7: lambda raw: None,  # v6 -> v7: resolved_email_checks is created by schema.sql
     8: lambda raw: _add_column(raw, "invoice_findings", "last_sent_on", "TEXT"),
+    9: lambda raw: None,  # v8 -> v9: lessons is created by schema.sql
+    10: _v10_staff_payments,
+    11: lambda raw: None,  # v10 -> v11: family_payments is created by schema.sql
+    # v11 -> v12: lessons keep their students; attendance is created by schema.sql
+    12: lambda raw: _add_column(raw, "lessons", "students_json", "TEXT NOT NULL DEFAULT '[]'"),
+    # v12 -> v13: invoices keep their billing period start; family_payment_findings is
+    # created by schema.sql
+    13: lambda raw: _add_column(raw, "invoices", "period_start", "TEXT"),
+    14: lambda raw: None,  # v13 -> v14: parent_names is created by schema.sql
+    # v14 -> v15: staff pay is a running balance, not periods; staff_balances is created
+    # by schema.sql, and the period findings (recomputed on every reconcile) go
+    15: _v15_staff_balances,
+    16: _v16_staff_weeks,
+    17: lambda raw: None,  # v16 -> v17: cash_payments is created by schema.sql
+    18: _v18_cash_marks,
 }
 
 #: Run after the migrations, so they can rely on columns a migration added.

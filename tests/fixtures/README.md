@@ -22,5 +22,4 @@ invoices (Jamie's October one is missing).
 | `zapier_tables/students_bridge_output.json` | Bridge output for the students Table, the **only** source of students. Real field names; fictional values: two siblings, `""` and `null` empties, an `Email` holding a phone number. Date format of `Date Started`/`Inactive Date` is a guess (blank in the real Table) | `ZapierTablesSource` student tests |
 | `emails/sent_messages.json` | `RawEmail` list | `FakeEmailReader`, email parser tests |
 | `emails/expected.json` | What the parser should extract from each message | email parser tests (next task) |
-| `calendar/events.json` | `RawCalendarEvent` list, including messy notes | `FakeCalendarSource`, calendar parser tests |
-| `calendar/expected.json` | What the parser should extract from each event | calendar parser tests (next task) |
+| `calendar/events.json` | `RawCalendarEvent` list of lessons (staff, group, owner, absent, unknown teacher) and one other event, calendar "Lessons" | `FakeCalendarSource`, sync tests |

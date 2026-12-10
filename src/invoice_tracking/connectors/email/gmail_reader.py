@@ -1,4 +1,4 @@
-"""Read-only Gmail connector: lists the manager's *sent* messages.
+"""Read-only Gmail connector: the manager's *sent* invoices and *received* payment emails.
 
 Scope: ``gmail.readonly``. This class has no way to send. It shares the one Gmail
 token with the sender (docs/adr/0010).
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
-from email.utils import getaddresses
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,11 @@ _MESSAGE_FIELDS = (
 
 #: Only these headers are kept. Cc is deliberately not read (decided Dec 2026).
 _HEADERS = ("To", "Subject")
+
+#: Headers kept for received payment emails (docs/PAYMENTS.md section 3.2): the payer
+#: or bank (From, Reply-To) and Interac's per-transfer key and message type. To isn't
+#: needed (it's the manager).
+_PAYMENT_HEADERS = ("Subject", "From", "Reply-To", "X-PaymentKey", "X-MessageType")
 
 
 class GmailReader:
@@ -69,10 +74,21 @@ class GmailReader:
         ``since`` must be timezone-aware. Follows every page of search results, then
         fetches each message's headers and attachment filenames.
         """
+        return self._search(query or DEFAULT_SENT_QUERY, since, _HEADERS)
+
+    def list_payment_emails(self, since: datetime, query: str) -> Iterable[RawEmail]:
+        """Received payment emails matching ``query`` (``payments.query`` in
+        ``matching_rules.yaml``) at or after ``since``, oldest first. ``sent_at`` is when
+        Gmail received the email: the deposit date (docs/PAYMENTS.md section 5.4)."""
+        return self._search(query, since, _PAYMENT_HEADERS)
+
+    def _search(self, query: str, since: datetime, keep: tuple[str, ...]) -> list[RawEmail]:
+        """Every message matching ``query`` at or after ``since``, keeping only the
+        ``keep`` headers, oldest first."""
         if since.tzinfo is None:
             raise ValueError("since must be timezone-aware")
         messages = self._service().users().messages()
-        search = f"{query or DEFAULT_SENT_QUERY} after:{int(since.timestamp())}"
+        search = f"{query} after:{int(since.timestamp())}"
         ids: list[str] = []
         page_token: str | None = None
         while True:
@@ -87,7 +103,8 @@ class GmailReader:
             _to_raw_email(
                 messages.get(
                     userId="me", id=message_id, format="full", fields=_MESSAGE_FIELDS
-                ).execute()
+                ).execute(),
+                keep,
             )
             for message_id in dict.fromkeys(ids)  # de-duplicate, keep order
         ]
@@ -130,14 +147,17 @@ class GmailReader:
         return build("gmail", "v1", credentials=credentials, cache_discovery=False)
 
 
-def _to_raw_email(message: dict[str, Any]) -> RawEmail:
-    """Map one ``messages.get`` response (``_MESSAGE_FIELDS`` only) to a ``RawEmail``."""
+def _to_raw_email(message: dict[str, Any], keep: tuple[str, ...] = _HEADERS) -> RawEmail:
+    """Map one ``messages.get`` response (``_MESSAGE_FIELDS`` only) to a ``RawEmail``,
+    keeping only the ``keep`` headers."""
     payload = message.get("payload", {})
+    wanted = {name.lower() for name in keep}
     headers = {
         h["name"].lower(): h.get("value", "")
         for h in payload.get("headers", [])
-        if h.get("name", "").lower() in {name.lower() for name in _HEADERS}
+        if h.get("name", "").lower() in wanted
     }
+    sender_name, sender_address = parseaddr(headers.get("from", ""))
     return RawEmail(
         message_id=message["id"],
         thread_id=message.get("threadId"),
@@ -146,6 +166,11 @@ def _to_raw_email(message: dict[str, Any]) -> RawEmail:
         to=tuple(address for _, address in getaddresses([headers.get("to", "")]) if address),
         subject=headers.get("subject", ""),
         attachment_names=tuple(_filenames(payload)),
+        sender_name=sender_name.strip(),
+        sender_address=sender_address.strip(),
+        reply_to=tuple(a for _, a in getaddresses([headers.get("reply-to", "")]) if a),
+        payment_key=headers.get("x-paymentkey", "").strip() or None,
+        message_type=headers.get("x-messagetype", "").strip() or None,
     )
 
 

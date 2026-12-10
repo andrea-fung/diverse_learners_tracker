@@ -12,7 +12,6 @@ from invoice_tracking.domain.enums import (
     InvoiceStatus,
     ReminderKind,
     ReminderOutcome,
-    StaffPaymentStatus,
 )
 from invoice_tracking.domain.models import (
     InvoiceEmailCheck,
@@ -20,7 +19,7 @@ from invoice_tracking.domain.models import (
     OutgoingEmail,
     Reminder,
     ReminderRequest,
-    StaffPaymentFinding,
+    StaffBalance,
 )
 from invoice_tracking.services.reconciliation import ReconciliationReport
 from invoice_tracking.services.reminders import (
@@ -172,7 +171,7 @@ def _finding(
 
 
 def _report(
-    *findings: InvoiceFinding, staff: tuple[StaffPaymentFinding, ...] = ()
+    *findings: InvoiceFinding, staff: tuple[StaffBalance, ...] = ()
 ) -> ReconciliationReport:
     short_email = InvoiceEmailCheck(
         email_message_id="m1",
@@ -183,7 +182,7 @@ def _report(
         found=1,
     )
     return ReconciliationReport(
-        invoice_findings=findings, staff_findings=staff, email_checks=(short_email,)
+        invoice_findings=findings, staff_balances=staff, email_checks=(short_email,)
     )
 
 
@@ -212,25 +211,10 @@ def test_short_emails_send_no_reminder_of_their_own() -> None:
     assert requests_from_findings(_report()) == []
 
 
-def test_overdue_staff_payment_gets_a_reminder() -> None:
-    staff = (
-        StaffPaymentFinding(
-            staff_id="st-1",
-            period_start=date(2026, 10, 1),
-            period_end=date(2026, 10, 31),
-            due_on=date(2026, 11, 7),
-            status=StaffPaymentStatus.OVERDUE,
-        ),
-        StaffPaymentFinding(
-            staff_id="st-2",
-            period_start=date(2026, 10, 1),
-            period_end=date(2026, 10, 31),
-            due_on=date(2026, 11, 7),
-            status=StaffPaymentStatus.PAID_ON_TIME,
-        ),
-    )
-    (request,) = requests_from_findings(_report(staff=staff))
-    assert (request.kind, request.subject_id) == (ReminderKind.STAFF_NOT_PAID, "st-1")
+def test_staff_pay_owed_gets_no_reminder() -> None:
+    """Staff pay is a running balance with no due date (10 Dec 2026)."""
+    owed = StaffBalance(staff_id="st-1", minutes=60, owed_cents=3000, paid_cents=0)
+    assert requests_from_findings(_report(staff=(owed,))) == []
 
 
 # ---- repeats (re_remind_after_days)

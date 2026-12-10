@@ -328,3 +328,64 @@ def test_missing_zapier_credentials_name_the_data_home_env(tmp_path: Path) -> No
     )
     with pytest.raises(TutorBirdSourceError, match=r"data home's \.env"):
         list(source.fetch_students())
+
+
+# ---- attendance Table (Tutorbird_attendance) -------------------------------------------
+
+
+def _attendance_source(records: list[dict[str, Any]], tmp_path: Path) -> ZapierTablesSource:
+    return ZapierTablesSource(
+        bridge_dir=tmp_path,
+        table_ids=ZapierTableIds("inv", "stu", "att"),
+        client_id=SecretStr("fake-client-id"),
+        client_secret=SecretStr("fake-s3cr3t-value"),
+        runner=lambda args, env: json.dumps(records),
+    )
+
+
+def test_attendance_rows_latest_wins_and_incomplete_skipped(tmp_path: Path) -> None:
+    records = [
+        _record(
+            "1",
+            event_id="evt_a",
+            student_id="s1",
+            family_id="f1",
+            event_date="2026-11-05T18:00:00Z",
+            attendance="Unrecorded",
+        ),
+        _record(
+            "2",
+            event_id="evt_a",
+            student_id="s1",
+            family_id="f1",
+            event_date="2026-11-05T18:00:00Z",
+            attendance="Absent, notice given",
+        ),
+        _record("3", event_id="evt_b", student_id="s2", event_date="2026-11-06"),
+        _record("4", event_id="evt_c", event_date="2026-11-06"),  # no student
+        _record("5", event_id="evt_d", student_id="s3"),  # no date
+    ]
+    rows = {a.event_id: a for a in _attendance_source(records, tmp_path).fetch_attendance()}
+    assert set(rows) == {"evt_a", "evt_b"}
+    assert rows["evt_a"].notice_given
+    assert rows["evt_a"].event_at is not None
+    assert rows["evt_b"].event_at is None  # date only
+    assert rows["evt_b"].attendance == ""
+
+
+def test_no_attendance_table_reads_nothing(tmp_path: Path) -> None:
+    source = _source_with([], tmp_path)  # no attendance Table ID
+    assert source.fetch_attendance() == []
+    assert source.calls == []  # type: ignore[attr-defined]
+
+
+def test_unreadable_attendance_date(tmp_path: Path) -> None:
+    records = [_record("9", student_id="s1", event_date="next Tuesday")]
+    with pytest.raises(TutorBirdSourceError, match="event_date") as err:
+        _attendance_source(records, tmp_path).fetch_attendance()
+    assert "Tuesday" not in str(err.value)
+
+
+def test_invoice_start_date_is_its_billing_period(tmp_path: Path) -> None:
+    invoices = list(_zapier(tmp_path).fetch_invoices())
+    assert [i.period_start for i in invoices] == [date(2026, 10, 1), date(2026, 10, 1)]

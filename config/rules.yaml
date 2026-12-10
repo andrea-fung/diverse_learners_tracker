@@ -22,15 +22,47 @@ invoices:
   # Send another reminder for the same missed invoice after this many days.
   # null = remind once only.
   re_remind_after_days: null
+  # From this billing month on, a student is only expected to get an invoice for a
+  # month they had a billable lesson in the synced calendar (requested Dec 2026): any
+  # lesson, or an (Absent) one unless TutorBird's attendance says "Absent, notice
+  # given". A month the calendar has no lessons for at all falls back to the schedule
+  # alone. null = the schedule alone, always.
+  lessons_from: 2026-09-01
+  # Family payments (docs/PAYMENTS.md section 6.3): an invoice paid to within this
+  # many dollars counts as paid in full (rounding, small fees).
+  payment_tolerance: 1.00
 
 staff_payments:
-  # monthly (1st to last day of the month) |
-  # semi-monthly (1st-15th, then 16th to last day of the month)
-  pay_period: monthly
-  # Staff must be paid (a matching "paid" calendar note) within this many days
-  # after the pay period ends.
-  due_days_after_period_end: 7
+  # How staff pay is checked (docs/PAYMENTS.md section 5): a running balance per staff
+  # member (decided 10 Dec 2026; no pay periods, due dates or staff reminders). Every
+  # lesson taught (the lessons calendar) adds minutes x hourly_wage (staff.yaml); every
+  # Beem e-transfer confirmation pays off the oldest unpaid lessons first. Counted from
+  # reconciliation.start_on.
+  # A balance within this much of zero counts as fully paid (rounding).
+  amount_tolerance: 1.00
+  # Lessons paid for more than their length (decided 10 Dec 2026): lesson minutes ->
+  # minutes charged. A 50-minute lesson is paid as an hour; other lengths as they are.
+  charged_minutes:
+    50: 60
 
 reconciliation:
-  # How far back reconcile looks.
-  lookback_days: 120
+  # How far back reconcile looks for due dates. 184 days always holds 6 monthly due
+  # dates (decided Dec 2026: the dashboard shows 6 months). The first sync on a new
+  # database also reads Gmail this far back (plus invoices.early_days).
+  lookback_days: 184
+  # No due date before this one is tracked, so the window never reaches back before the
+  # tracker's emails start (13 Aug 2026; the first due date after it is 1 Sep).
+  # Earlier invoices would otherwise show as not sent. null = no floor.
+  start_on: 2026-09-01
+
+dashboard:
+  # The Invoices matrix shows the latest this-many invoice months. Older months drop
+  # off; it fills up to this many first. Keep lookback_days long enough to hold them.
+  matrix_months: 6
+  # No invoice month before this one is shown anywhere on the dashboard (the day is
+  # ignored). The tracker's first due date (1 Sep) bills August, which it can't check
+  # against TutorBird's invoices (they start in September). null = show every month.
+  first_month: 2026-09-01
+  # The Staff payments matrix shows the latest this-many weeks (Monday to Sunday).
+  # A staff member with no lessons in them has no row.
+  staff_weeks: 12

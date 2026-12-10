@@ -6,9 +6,13 @@ from datetime import UTC, date, datetime
 import pytest
 
 from invoice_tracking.dashboard.view_model import (
+    MATRIX_CELLS,
     STATUS_LABELS,
+    MatrixCell,
+    invoice_matrix,
     load_dashboard_data,
     placeholder_data,
+    student_labels,
 )
 from invoice_tracking.domain.enums import (
     BillingMonth,
@@ -19,7 +23,6 @@ from invoice_tracking.domain.enums import (
     ReminderOutcome,
     ReviewDecision,
     Source,
-    StaffPaymentStatus,
 )
 from invoice_tracking.domain.models import (
     InvoiceEmailCheck,
@@ -30,6 +33,8 @@ from invoice_tracking.domain.models import (
     ReviewItem,
     SourceRef,
     Staff,
+    StaffBalance,
+    StaffWeek,
     Student,
 )
 from tests.fakes import InMemoryRepository
@@ -40,12 +45,12 @@ def test_placeholder_summary_counts() -> None:
     s = data.summary
     assert data.is_placeholder
     assert (s.invoices_past_due, s.invoices_overdue) == (3, 1)
-    assert (s.staff_due, s.staff_paid, s.staff_overdue) == (2, 1, 1)
+    assert (s.staff_owed_cents, s.staff_owed_to) == (3000, 1)
     assert s.review_pending == 2
 
 
 def test_every_status_has_a_label() -> None:
-    assert set(InvoiceStatus) | set(StaffPaymentStatus) <= set(STATUS_LABELS)
+    assert set(InvoiceStatus) <= set(STATUS_LABELS)
 
 
 def test_load_from_an_empty_repository() -> None:
@@ -342,3 +347,242 @@ def test_invoices_table_shows_the_last_send(store: InMemoryRepository) -> None:
     store.replace_findings([finding], [])
     (row,) = load_dashboard_data(store).invoices
     assert row.last_sent_on == date(2026, 11, 9)  # the follow-up, not the first email
+
+
+# --------------------------------------------------------------------------- matrix
+
+
+def test_matrix_has_a_row_per_student_and_a_column_per_month(store: InMemoryRepository) -> None:
+    m = load_dashboard_data(store).invoice_matrix
+    assert m.months == (date(2026, 9, 1), date(2026, 10, 1), date(2026, 11, 1))
+    inv, todo = MatrixCell.INVOICED, MatrixCell.TODO
+    assert m.rows == (
+        ("Alex Example", (inv, todo, None)),  # the family finding counts for each sibling
+        ("Jamie Example", (None, todo, None)),
+        ("Jordan Sample", (inv, None, todo)),  # sent late is INVOICED too; blank: none due
+    )
+
+
+def test_matrix_cell_is_todo_if_any_due_date_in_the_month_is_not_sent() -> None:
+    m = invoice_matrix(
+        [
+            ("s1", OCT1, InvoiceStatus.SENT_ON_TIME),
+            ("s1", OCT1, InvoiceStatus.OVERDUE),
+            ("s1", NOV1, InvoiceStatus.SENT_LATE),
+            ("s2", NOV1, InvoiceStatus.DUE),
+        ],
+        {"s1": "Zed", "s2": "Amy"},
+    )
+    assert m.months == (OCT1, NOV1)
+    assert m.rows == (
+        ("Amy", (None, MatrixCell.TODO)),  # sorted by name
+        ("Zed", (MatrixCell.TODO, MatrixCell.INVOICED)),
+    )
+
+
+def test_every_status_maps_to_a_matrix_cell() -> None:
+    assert set(MATRIX_CELLS) == set(InvoiceStatus)
+
+
+def test_students_sharing_a_name_get_their_family() -> None:
+    labels = student_labels(
+        ["a", "b", "c"], {"a": "Sam", "b": "Sam", "c": "Lee"}, lambda sid: f"family {sid}"
+    )
+    assert labels == {"a": "Sam (family a)", "b": "Sam (family b)", "c": "Lee"}
+
+
+def test_placeholder_has_a_matrix() -> None:
+    m = placeholder_data(date(2026, 12, 1)).invoice_matrix
+    assert [name for name, _ in m.rows] == ["Alex", "Jamie", "Jordan"]
+
+
+def test_matrix_keeps_only_the_latest_months() -> None:
+    months = [date(2026, m, 1) for m in range(1, 9)]  # Jan..Aug
+    entries = [("s1", m, InvoiceStatus.SENT_ON_TIME) for m in months]
+    entries.append(("s2", date(2026, 1, 1), InvoiceStatus.OVERDUE))  # only in a dropped month
+    m = invoice_matrix(entries, {"s1": "Ann", "s2": "Bo"}, max_months=6)
+    assert m.months == tuple(months[2:])  # Mar..Aug: the oldest two dropped
+    assert [name for name, _ in m.rows] == ["Ann"]  # Bo has nothing left to show
+
+
+def test_matrix_fills_up_before_dropping() -> None:
+    entries = [("s1", date(2026, m, 1), InvoiceStatus.DUE) for m in (9, 10, 11)]
+    assert len(invoice_matrix(entries, {}, max_months=6).months) == 3
+
+
+def test_dashboard_limits_the_matrix(store: InMemoryRepository) -> None:
+    m = load_dashboard_data(store, matrix_months=2).invoice_matrix
+    assert m.months == (date(2026, 10, 1), date(2026, 11, 1))
+
+
+def test_dashboard_hides_months_before_first_month(store: InMemoryRepository) -> None:
+    assert date(2026, 10, 1) in load_dashboard_data(store).invoice_matrix.months
+    data = load_dashboard_data(store, first_month=date(2026, 11, 15))  # day ignored
+    assert data.invoice_matrix.months == (date(2026, 11, 1),)
+    assert all(row.invoice_month == "November 2026" for row in data.invoices)
+
+
+def test_sent_month_turns_paid_when_the_family_paid(store: InMemoryRepository) -> None:
+    from invoice_tracking.domain.enums import FamilyPaymentStatus
+    from invoice_tracking.domain.models import FamilyPaymentFinding
+
+    household = next(
+        f.family_id
+        for f in store.list_invoice_findings()
+        if f.scheduled_on.month == 10
+        and len(f.student_ids) == 1
+        and f.status in (InvoiceStatus.SENT_ON_TIME, InvoiceStatus.SENT_LATE)
+    )
+    store.family_findings = [
+        FamilyPaymentFinding(
+            family_id=household,
+            billing_month=date(2026, 9, 1),
+            invoices=1,
+            invoiced_cents=100,
+            paid_cents=100,
+            status=FamilyPaymentStatus.PAID,
+        ),
+        FamilyPaymentFinding(  # a not-sent month stays TODO even if "paid"
+            family_id=household,
+            billing_month=date(2026, 10, 1),
+            invoices=1,
+            invoiced_cents=100,
+            paid_cents=100,
+            status=FamilyPaymentStatus.PAID,
+        ),
+    ]
+    rows = dict(load_dashboard_data(store).invoice_matrix.rows)
+    paid_rows = [name for name, cells in rows.items() if MatrixCell.PAID in cells]
+    assert paid_rows  # the family's sent September cell(s) are green
+    for name in paid_rows:
+        assert rows[name][1] is not MatrixCell.PAID  # October wasn't sent: not PAID
+
+
+# ---- Staff payments: a running balance per staff member
+
+
+def _balance(**kwargs: object) -> StaffBalance:
+    return StaffBalance.model_validate({"staff_id": "st-1", "minutes": 180, **kwargs})
+
+
+def test_staff_matrix_has_staff_down_and_weeks_across() -> None:
+    repo = InMemoryRepository()
+    repo.upsert_staff(
+        [
+            Staff(staff_id="st-1", name="Morgan Teacher"),
+            Staff(staff_id="st-2", name="Casey Tutor"),
+            Staff(staff_id="st-3", name="Sam Instructor"),
+        ]
+    )
+    nov2, nov9, nov16 = date(2026, 11, 2), date(2026, 11, 9), date(2026, 11, 16)
+    morgan = _balance(
+        weeks=(
+            StaffWeek(week_start=nov2, minutes=60, owed_cents=3000),
+            StaffWeek(week_start=nov16, minutes=60, owed_cents=3000, unpaid_cents=1500),
+        )
+    )
+    casey = _balance(
+        staff_id="st-2", weeks=(StaffWeek(week_start=nov9, minutes=60, owed_cents=3000),)
+    )
+    sam = _balance(staff_id="st-3", weeks=(StaffWeek(week_start=nov9, minutes=90),))
+    repo.replace_findings([], [morgan, casey, sam])
+    data = load_dashboard_data(repo, today=date(2026, 11, 25))  # a Wednesday
+    m = data.staff
+    assert m.weeks == (nov2, nov9, nov16, date(2026, 11, 23))  # to the current week
+    rows = dict(m.rows)
+    assert list(rows) == ["Casey Tutor", "Morgan Teacher", "Sam Instructor"]  # by name
+    first, blank, partly, now = rows["Morgan Teacher"]
+    assert first is not None
+    assert partly is not None
+    assert (first.text, first.paid) == ("$30.00", True)
+    assert blank is None  # no lessons that week
+    assert now is None
+    assert (partly.paid, partly.detail) == (False, "1.00 h, $15.00 still unpaid")
+    sam_week = rows["Sam Instructor"][1]
+    assert sam_week is not None
+    assert sam_week.detail == "1.50 h, wage not set"
+    assert (data.summary.staff_owed_cents, data.summary.staff_owed_to) == (1500, 1)
+
+
+def test_staff_matrix_is_empty_without_lessons() -> None:
+    repo = InMemoryRepository()
+    repo.replace_findings([], [_balance(paid_cents=5000)])  # paid ahead, nothing taught
+    assert load_dashboard_data(repo).staff.rows == ()
+
+
+def test_staff_matrix_keeps_only_the_latest_weeks() -> None:
+    """With 12 weeks, the oldest drop off; a staff member left with none has no row."""
+    repo = InMemoryRepository()
+    repo.upsert_staff([Staff(staff_id="st-1", name="Morgan"), Staff(staff_id="st-2", name="Casey")])
+    first = date(2026, 9, 7)  # a Monday, 14 weeks before the current one
+    today = date(2026, 12, 16)  # in the week of Mon 14 Dec
+    old = _balance(staff_id="st-2", weeks=(StaffWeek(week_start=first, minutes=60),))
+    recent = _balance(
+        weeks=(
+            StaffWeek(week_start=first, minutes=60),
+            StaffWeek(week_start=date(2026, 12, 14), minutes=60),
+        )
+    )
+    repo.replace_findings([], [old, recent])
+    m = load_dashboard_data(repo, staff_weeks=12, today=today).staff
+    assert len(m.weeks) == 12
+    assert (m.weeks[0], m.weeks[-1]) == (date(2026, 9, 28), date(2026, 12, 14))
+    assert [name for name, _ in m.rows] == ["Morgan"]  # Casey taught only in a dropped week
+    assert len(load_dashboard_data(repo, today=today).staff.weeks) == 15  # no limit
+
+
+# ---- Cash/cheque families (docs/PAYMENTS.md section 8)
+
+
+def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
+    from invoice_tracking.domain.models import CashPayment
+    from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
+    from invoice_tracking.services.review import mark_cash_paid
+
+    sep = date(2026, 9, 1)
+    ref = review_ref_cash_payment("fam-b", sep)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    store.add_review_items(
+        [
+            ReviewItem(
+                review_id=review_id,
+                source=ref,
+                match=_match("fam-b", CASH_PAYMENT, "Jordan Sample"),
+            )
+        ]
+    )
+    data = load_dashboard_data(store, cash_families=("fam-b",))
+    (card,) = [r for r in data.review if r.review_id == review_id]
+    assert card.kind == "Cash/cheque payment"
+    assert card.proposed == "Sam Sample"
+    assert card.proposed_id == "fam-b"
+    assert card.invoice_month == sep
+    assert card.invoice_sent_on == OCT1  # the September invoice (due 1 Oct) was sent then
+    assert card.emails == ()
+    rows = dict(data.invoice_matrix.rows)
+    assert rows["Jordan Sample (cash/cheque)"][0] is MatrixCell.INVOICED
+    assert data.cash_paid == ()
+
+    mark_cash_paid(
+        store,
+        review_id=review_id,
+        household_id="fam-b",
+        billing_month=sep,
+        marked_on=date(2026, 10, 9),
+    )
+    data = load_dashboard_data(store, cash_families=("fam-b",))
+    assert review_id not in {r.review_id for r in data.review}
+    assert dict(data.invoice_matrix.rows)["Jordan Sample (cash/cheque)"][0] is MatrixCell.PAID
+    (paid,) = data.cash_paid
+    assert (paid.family, paid.billing_month, paid.marked_on) == (
+        "Sam Sample",
+        sep,
+        date(2026, 10, 9),
+    )
+    assert store.list_cash_payments() == [
+        CashPayment(
+            household_id="fam-b",
+            billing_month=sep,
+            marked_on=date(2026, 10, 9),
+        )
+    ]

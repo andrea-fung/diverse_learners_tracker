@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import date
 
-from invoice_tracking.domain.models import Invoice, Student
+from invoice_tracking.domain.models import Attendance, Invoice, Student
 
 
 class McpTutorBirdSource:
@@ -23,4 +23,7 @@ class McpTutorBirdSource:
         raise NotImplementedError("TutorBird has no MCP server or API yet")
 
     def fetch_invoices(self, since: date | None = None) -> Iterable[Invoice]:
+        raise NotImplementedError("TutorBird has no MCP server or API yet")
+
+    def fetch_attendance(self) -> Iterable[Attendance]:
         raise NotImplementedError("TutorBird has no MCP server or API yet")

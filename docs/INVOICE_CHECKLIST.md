@@ -18,8 +18,8 @@ each stage needs the ones above it.
 
 ### Decisions so far (Dec 2026)
 
-- **All TutorBird data comes from Zapier Tables** (students and invoices; family
-  payments are not tracked), read
+- **All TutorBird data comes from Zapier Tables** (students and invoices; no payments
+  Zap: payments come from e-transfer emails, [PAYMENTS.md](PAYMENTS.md)), read
   through the Node bridge with the Zapier client ID and secret from the data home's
   `.env`. There is
   **no CSV import and no history backfill**: invoices are tracked from when the Zap
@@ -77,8 +77,10 @@ These are guesses in the code today. Check them before building on them.
       found has been fixed in the Zapier Table (re-checked Dec 2026).
 - [x] **"Last Name" field name.** The invisible character seen on the first read is
       gone (re-checked Dec 2026).
-- [x] **Family payments.** Not tracked (decided Dec 2026): no payments Zap or Table,
-      and the code reads only students and invoices from TutorBird.
+- [x] **Family payments.** No payments Zap or Table (decided Dec 2026): the code reads
+      only students and invoices from TutorBird. *Updated 9–10 Dec 2026:* family payments
+      come from Interac e-transfer emails instead, with cash/cheque marked by hand
+      ([PAYMENTS.md](PAYMENTS.md), ADRs 0016 and 0018).
 - [x] **Currency.** Neither source has a currency column; all amounts are CAD
       (`currency` in `config/rules.yaml`).
 
@@ -227,7 +229,7 @@ These are guesses in the code today. Check them before building on them.
       Done: staff → TutorBird (students, invoices) → Gmail → calendar. The calendar is
       **skipped, not failed**, while not configured (no source, parser or calendar
       names), so `last_sync_at` still advances; a configured step that fails blocks it.
-      Window: last sync − 7 days (first run: 120 days). If TutorBird fails, emails are
+      Window: last sync − 7 days (first run: `lookback_days` + `early_days`, 186 days). If TutorBird fails, emails are
       matched against students stored by earlier syncs. Errors in the report never
       quote record values.
       A pending review item whose row became confident or was replaced is closed as
@@ -275,9 +277,11 @@ All in [reconciliation.py](../src/invoice_tracking/services/reconciliation.py). 
       `python -m tests.local.test_real_email_samples` after reviewing changes).
 - [x] **Put it together.** `ReconciliationService.run`: build households, then per
       household: due dates → per-student matches → family fallback → email checks;
-      then `replace_findings`. Window: due dates from today − `lookback_days` to today;
+      then `replace_findings`. Window: due dates from today − `lookback_days` (184 since
+      Dec 2026), never before `start_on` (1 Sep 2026), to today;
       only accepted evidence counts. Staff findings stay empty until the staff side is
-      built. Checked on the local database (Dec 2026, test mailbox): 18 students × 4
+      built ([PAYMENTS.md](PAYMENTS.md): pay owed from lessons × wage, paid from Beem
+      e-transfer emails). Checked on the local database (Dec 2026, test mailbox): 18 students × 4
       due dates, all overdue, as expected with no family emails in that mailbox.
 - [x] **CLI command `invoice-tracking reconcile`** wired up (`_reconcile` in cli.py):
       runs `ReconciliationService` on the SQLite store and prints counts only (per
@@ -344,11 +348,18 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       the database for deduplication.) The page shows placeholder data only when there is no database yet. The
       "family paid" column was dropped (payments aren't tracked). Tests:
       `tests/dashboard/test_view_model.py`.
-- [ ] **Invoices tab.** One row per finding: students, **invoice month** (the month
-      of the invoice that is due, e.g. October 2026 for due 1 Nov), sent on, status;
-      overdue first (done Dec 2026; the family and found/expected columns were removed,
-      and the Review queue is now the first tab). Still to do: mark rows "months
-      unconfirmed" while a months question is unanswered.
+- [ ] **Invoices tab.** A matrix since 9 Dec 2026 (it replaced the list of overdue and
+      due rows): one row per student, one column per invoice month (the month billed,
+      e.g. October 2026 for due 1 Nov). Cells: **INVOICED** (yellow, sent on time or
+      late), **TODO** (light red, due or overdue), blank (nothing due). Design:
+      [DESKTOP_APP.md](DESKTOP_APP.md) section 6. Shows the latest 6 months
+      (`dashboard.matrix_months`), with reconcile keeping 184 days from 1 Sep 2026
+      (`lookback_days`, `start_on`; decided 9 Dec 2026). Still to do:
+  - [x] **Paid invoices in green** (9 Dec 2026): a sent month the family's e-transfers
+        cover is PAID (green); INVOICED (yellow) means sent but not paid in full
+        ([PAYMENTS.md](PAYMENTS.md) section 6.3).
+  - [ ] Cash/cheque families marked **Paid** from the Review queue (PAYMENTS.md step 7).
+  - [ ] Mark cells "months unconfirmed" while a months question is unanswered.
 - [x] **Incomplete emails.** Listed at the bottom of the Review queue tab: family, sent
       date, months covered, "found of expected" invoices, and which (student, month) is
       missing. A **Resolved** button hides one for good (`resolved_email_checks`, schema
@@ -433,7 +444,7 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
          `invoice_tracking.test.db` in the same `data/` folder, together with its
          `-wal` and `-shm` files if present);
       2. `invoice-tracking run` (dry run): sync, reconcile and remind rebuild it from
-         the manager's mailbox (the first sync reads 120 days back);
+         the manager's mailbox (the first sync reads 186 days back since Dec 2026);
       3. check the result with `invoice-tracking remind --preview`;
       4. only then `invoice-tracking remind --live`.
 - [ ] **launchd job every 5 days** ([ADR 0012](adr/0012-scheduling-every-five-days.md)).
@@ -459,6 +470,25 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
 
 ## 9. Later features
 
+- [x] **Payments: from families, and to staff.** Built 9–10 Dec 2026
+      ([PAYMENTS.md](PAYMENTS.md); ADRs [0016](adr/0016-payments-from-interac-email-headers.md),
+      [0017](adr/0017-staff-pay-as-a-running-balance.md),
+      [0018](adr/0018-cash-and-cheque-payments-marked-in-review.md)).
+      Family e-transfers and Beem staff confirmations from Gmail headers; family
+      payments pay TutorBird's invoices by amount, oldest month first, and paid months
+      turn green on the Invoices matrix. Cash/cheque families in
+      `config/payment_method.yaml`, marked **Paid** from the Review queue. Staff pay is
+      a running balance: lessons from the calendar (the teacher named in each title,
+      50-minute lessons charged as 60) × hourly wage, paid off oldest first, shown week
+      by week on the Staff payments tab; no pay periods or staff reminders. The owner's
+      lessons (`owner_names`) are skipped.
+  - [ ] Check on real mail what claiming a "Claim your deposit!" transfer sends, and
+        what an expired or cancelled one looks like (PAYMENTS.md section 11).
+  - [ ] Copy `staff.yaml` and `payment_method.yaml` to the real tracker's Mac when it's
+        set up.
+  - [ ] Only if a staff member starts teaching group lessons: decide how they're paid
+        (PAYMENTS.md section 11).
+
 - [ ] **Settings tab in the app.** Change the rules, schedules and staff list from the
       dashboard instead of editing YAML files. Build a `ConfigStore` in `settings.py`
       that validates with the existing models, writes atomically and keeps a `.bak`
@@ -473,23 +503,30 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
   - [x] `make update` (`scripts/update_tracker.sh`): pull, reinstall, rebuild and install
         the app, update the rules, check the config.
   - [x] `invoice-tracking home update-rules`: new default rules into the home, with backups.
-  - [ ] Set up the other Mac (DESKTOP_APP.md 12.3), move the data across, and stop the
-        launchd job here.
+  - [ ] Set up the other Mac (DESKTOP_APP.md 12.3) with its own new database (the data
+        isn't moved across), decide its review items, and stop the launchd job here.
   - [ ] One release end to end with `make update` (12.4).
-- [ ] **Families who pay by cash.** Their invoices may not be emailed, so the email
-      checks would send false "not sent" reminders. Mark cash families (config list or
-      a TutorBird field), decide how their invoices are checked (skip, use TutorBird's
-      own record, or confirm on the dashboard), and show them as "cash" on the
-      dashboard. TODO in reconciliation.py (rule 0).
+- [x] **Families who pay by cash.** Decided 9 Dec 2026: their invoices are still sent
+      by email, so the "invoice not sent" checks apply to them as to everyone. Only
+      their payments differ: listed in `config/payment_method.yaml` and marked **Paid**
+      from the Review queue ([PAYMENTS.md](PAYMENTS.md) sections 7 and 8).
 - [ ] **Several due dates in one billing month** (weekly, every n weeks). Today one
       invoice per student per month covers all of them, so a missing second invoice
       isn't flagged. Match the k-th due date to the k-th attachment: code and tests are
       commented out (search `SEVERAL-DUE-DATES`).
+- [x] **Invoices only for months with a lesson** (requested 10 Dec 2026;
+      `invoices.lessons_from`, `only_attended` in reconciliation.py). From September
+      2026 a student is expected only for a month they had a billable lesson in the synced
+      calendar: taught, or `(Absent)` unless attendance says "Absent, notice given". A month with no lessons at all in the calendar
+      falls back to the schedule, so a failed calendar sync never hides a missing
+      invoice. This covers most breaks: a month with no lessons expects no invoice.
 - [ ] **TODO: students on vacation** (requested Dec 2026). A student taking a break
       (e.g. a summer or holiday pause) gets no invoice for those months, but the
       tracker still expects one, so it shows them as overdue and would remind about
       them. Add a way to mark a pause, from a start date to an end date, and skip any
       due date inside it.
+      Mostly covered by "invoices only for months with a lesson" above; what's left is
+      a break that starts mid-month, and showing "on break" instead of a blank cell.
       - Decide where the pause is recorded: per student in the data home's config
         (e.g. `pauses:` in `invoice_schedules.yaml`), a TutorBird status such as "On
         Hold" if one exists, or a button on the dashboard.

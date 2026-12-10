@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
-from datetime import date
+from datetime import date, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -20,28 +20,46 @@ from typing import Any
 import streamlit as st
 
 from invoice_tracking.dashboard.view_model import (
+    CASH_PAYMENT_KIND,
+    LESSON_KIND,
+    PARENT_NAME_KIND,
+    PAYER_NOT_ON_FILE_KIND,
+    PAYER_SEVERAL_KIND,
     STATUS_LABELS,
     DashboardData,
     EmailPreview,
+    InvoiceMatrix,
+    MatrixCell,
     ReviewRow,
+    StaffMatrix,
     load_dashboard_data,
+    money,
     placeholder_data,
 )
 from invoice_tracking.domain.households import normalize_email
+from invoice_tracking.domain.models import OWNER_TARGET
 from invoice_tracking.ports.clock import SystemClock
 from invoice_tracking.services.reconciliation import ReconciliationService
 from invoice_tracking.services.review import (
     LinkedStudent,
+    add_parent_name,
+    dismiss_parent_name,
+    mark_cash_paid,
     reject_not_invoice,
+    resolve_family_payer,
     resolve_guessed_months,
+    resolve_lesson_teacher,
     resolve_no_attachment,
     resolve_other_family_student,
     resolve_several_families,
+    resolve_staff_payment,
     resolve_unknown_recipient,
     resolve_which_student,
+    undo_cash_paid,
 )
 from invoice_tracking.settings import (
     get_settings,
+    load_cash_families,
     load_config,
     load_rules,
     unmigrated_files,
@@ -70,7 +88,14 @@ def _load() -> DashboardData:
     if version < SCHEMA_VERSION:  # an older database: add the new tables (safe to repeat)
         init_db(engine)
     rules = load_rules(get_settings().config_dir / "rules.yaml")
-    return load_dashboard_data(SqliteRepository(engine), billing_month=rules.invoices.billing_month)
+    return load_dashboard_data(
+        SqliteRepository(engine),
+        billing_month=rules.invoices.billing_month,
+        matrix_months=rules.dashboard.matrix_months,
+        first_month=rules.dashboard.first_month,
+        staff_weeks=rules.dashboard.staff_weeks,
+        cash_families=load_cash_families(get_settings().config_dir / "payment_method.yaml"),
+    )
 
 
 def _rows(items: Any) -> list[dict[str, Any]]:
@@ -123,12 +148,17 @@ _KIND_ACCENT = {
     "No invoice attached": ("noattach", PALETTE["amber"]),
     "Months guessed from send date": ("months", PALETTE["teal"]),
     "Staff payment": ("staff", PALETTE["sky"]),
+    LESSON_KIND: ("lesson", PALETTE["teal"]),
+    PAYER_NOT_ON_FILE_KIND: ("payer", PALETTE["coral"]),
+    PAYER_SEVERAL_KIND: ("payers", PALETTE["coral"]),
+    PARENT_NAME_KIND: ("parentname", PALETTE["amber"]),
+    CASH_PAYMENT_KIND: ("cash", PALETTE["teal"]),
 }
 
 #: Summary tiles: (key, label, accent).
 _TILES = (
     ("overdue", "Invoices overdue", PALETTE["coral"]),
-    ("staff", "Staff payments overdue", PALETTE["amber"]),
+    ("staff", "Staff pay owed", PALETTE["amber"]),
     ("review", "Awaiting review", PALETTE["violet"]),
 )
 
@@ -185,7 +215,19 @@ _ISSUE_HELP = {
     "family than the one it was sent to.",
     "Months guessed from send date": "No month in the filenames or subject, so the "
     "month was guessed from when it was sent.",
-    "Staff payment": "A calendar note that may record a staff payment.",
+    "Staff payment": "A bank e-transfer confirmation to someone who isn't in staff.yaml. "
+    "Who was paid? The answer is remembered for that name.",
+    LESSON_KIND: "The lesson's title names a teacher who isn't in staff.yaml, or no "
+    "teacher. Pick who taught it; the answer is for this lesson only.",
+    PAYER_NOT_ON_FILE_KIND: "An e-transfer from someone whose name and email don't match "
+    "a family in TutorBird. The answer is remembered for this payer.",
+    PAYER_SEVERAL_KIND: "The payer's name matches more than one family. Which one paid? "
+    "The answer is remembered for this payer.",
+    PARENT_NAME_KIND: "TutorBird has no parent's name for this family, so the tracker "
+    "shows the student's name instead and can't match the parent's e-transfers by name. "
+    "Type the name here, or add it in TutorBird.",
+    CASH_PAYMENT_KIND: "This family pays by cash or cheque, so the tracker can't see the "
+    "payment. Has this invoice been paid? Leave the card until it is.",
 }
 
 
@@ -212,10 +254,72 @@ def _show_emails(item: ReviewRow) -> None:
     filenames only), or the calendar note for a staff item."""
     if item.emails:
         st.markdown("".join(_email_card(e) for e in item.emails), unsafe_allow_html=True)
-    elif item.kind == "Staff payment":
+    elif item.kind == LESSON_KIND:
+        when = (
+            f"{item.lesson_starts_at.astimezone():%a %d %b %Y, %H:%M}"
+            if item.lesson_starts_at
+            else "?"
+        )
+        length = f"{item.lesson_minutes} min" if item.lesson_minutes is not None else "?"
         st.markdown(
-            f'<div class="it-email"><div class="it-row"><span class="it-label">Note</span>'
-            f"<span>{escape(item.source_text)}</span></div></div>",
+            '<div class="it-email">'
+            f'<div class="it-row"><span class="it-label">Lesson</span>'
+            f'<span class="it-subject">{escape(item.source_text)}</span></div>'
+            f'<div class="it-row"><span class="it-label">When</span><span>{escape(when)}</span>'
+            f"</div>"
+            f'<div class="it-row"><span class="it-label">Length</span>'
+            f"<span>{escape(length)}</span></div></div>",
+            unsafe_allow_html=True,
+        )
+    elif item.kind == CASH_PAYMENT_KIND:
+        rows = (
+            ("Family", item.proposed or "?"),
+            ("Students", item.source_text),
+            ("Invoice", f"{item.invoice_month:%B %Y}" if item.invoice_month else "?"),
+            ("Sent", f"{item.invoice_sent_on:%a %d %b %Y}" if item.invoice_sent_on else "?"),
+        )
+        st.markdown(
+            '<div class="it-email">'
+            + "".join(
+                f'<div class="it-row"><span class="it-label">{label}</span>'
+                f"<span>{escape(value)}</span></div>"
+                for label, value in rows
+            )
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+    elif item.kind == PARENT_NAME_KIND:
+        st.markdown(
+            '<div class="it-email"><div class="it-row"><span class="it-label">Students</span>'
+            f'<span class="it-subject">{escape(item.source_text)}</span></div></div>',
+            unsafe_allow_html=True,
+        )
+    elif item.kind in (PAYER_NOT_ON_FILE_KIND, PAYER_SEVERAL_KIND):
+        received = f"{item.payment_on:%a %d %b %Y}" if item.payment_on else "?"
+        amount = money(item.payment_cents) if item.payment_cents is not None else "?"
+        rows = (
+            ("From", item.payer_name or "?"),
+            ("Amount", amount),
+            ("Received", received),
+            ("Subject", item.source_text),
+        )
+        st.markdown(
+            '<div class="it-email">'
+            + "".join(
+                f'<div class="it-row"><span class="it-label">{label}</span>'
+                f"<span>{escape(value)}</span></div>"
+                for label, value in rows
+            )
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+    elif item.kind == "Staff payment":
+        deposited = f"{item.payment_on:%a %d %b %Y}" if item.payment_on else "?"
+        st.markdown(
+            f'<div class="it-email"><div class="it-row"><span class="it-label">Subject</span>'
+            f'<span class="it-subject">{escape(item.source_text)}</span></div>'
+            f'<div class="it-row"><span class="it-label">Deposited</span>'
+            f"<span>{escape(deposited)}</span></div></div>",
             unsafe_allow_html=True,
         )
     else:
@@ -252,6 +356,8 @@ def _reconcile(repo: SqliteRepository) -> None:
         rules=config.rules,
         schedules=config.invoice_schedules(),
         clock=SystemClock(),
+        staff_roster=config.staff_roster(),
+        cash_families=config.cash_families(),
     ).run()
 
 
@@ -454,6 +560,124 @@ def _which_student(item: ReviewRow, data: DashboardData) -> None:
         )
 
 
+def _which_teacher(item: ReviewRow, data: DashboardData) -> None:
+    """ "Which staff member taught this?": a drop-down of the staff and the owner, then
+    Confirm; or "Not a lesson" (it doesn't count)."""
+    key = f"flow-{item.review_id}"
+    labels = {o.staff_id: o.label for o in data.staff_options}
+    labels[OWNER_TARGET] = "The owner (not paid here)"
+    ids = list(labels)
+    st.markdown("**Who taught this lesson?**")
+    chosen = _select("Taught by", ids, format_func=lambda sid: labels[sid], key=f"{key}-staff")
+    confirm, not_lesson = st.columns(2)
+    if confirm.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_lesson_teacher(repo, review_id=item.review_id, taught_by=chosen),
+        )
+    if not_lesson.button("Not a lesson", key=f"{key}-not-lesson"):
+        _save(
+            key,
+            lambda repo: resolve_lesson_teacher(repo, review_id=item.review_id, taught_by=None),
+        )
+
+
+def _which_payee(item: ReviewRow, data: DashboardData) -> None:
+    """ "Staff payment": a drop-down of the staff, then Confirm (remembered for this
+    payee name); or "Not a staff payment" (it doesn't count)."""
+    key = f"flow-{item.review_id}"
+    labels = {o.staff_id: o.label for o in data.staff_options}
+    if not labels:
+        st.markdown('<div class="it-muted">No staff in staff.yaml.</div>', unsafe_allow_html=True)
+        return
+    ids = list(labels)
+    st.markdown("**Who was paid?**")
+    chosen = _select("Paid to", ids, format_func=lambda sid: labels[sid], key=f"{key}-staff")
+    confirm, not_staff = st.columns(2)
+    if confirm.button("Confirm", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_staff_payment(repo, review_id=item.review_id, staff_id=chosen),
+        )
+    if not_staff.button("Not a staff payment", key=f"{key}-not-staff"):
+        _save(
+            key,
+            lambda repo: resolve_staff_payment(repo, review_id=item.review_id, staff_id=None),
+        )
+
+
+def _parent_name_missing(item: ReviewRow) -> None:
+    """ "Parent name missing": type the parent's name here (used until TutorBird has
+    one), fix it in TutorBird (the card then closes on the next sync), or "No parent to
+    add" (never asked again for this family)."""
+    key = f"flow-{item.review_id}"
+    household = item.proposed_id
+    st.markdown(
+        "**Who is the parent?** Type their first and last name, as on their e-transfers. "
+        "It's used until TutorBird has one (Parent Contact 1)."
+    )
+    name = st.text_input("Parent's name", key=f"{key}-name", placeholder="First Last")
+    save, none = st.columns(2)
+    if save.button("Save name", key=f"{key}-save", type="primary", disabled=household is None):
+        _save(
+            key,
+            lambda repo: add_parent_name(
+                repo, review_id=item.review_id, household_id=str(household), name=name
+            ),
+        )
+    if none.button("No parent to add", key=f"{key}-dismiss"):
+        _save(key, lambda repo: dismiss_parent_name(repo, review_id=item.review_id))
+
+
+def _cash_payment(item: ReviewRow) -> None:
+    """ "Cash/cheque payment": **Paid** once the money has come. Not paid yet: leave the
+    card; it stays until it is."""
+    key = f"flow-{item.review_id}"
+    household, month = item.proposed_id, item.invoice_month
+    if (
+        st.button("Paid", key=f"{key}-paid", type="primary", disabled=household is None)
+        and household is not None
+        and month is not None
+    ):
+        _save(
+            key,
+            lambda repo: mark_cash_paid(
+                repo,
+                review_id=item.review_id,
+                household_id=household,
+                billing_month=month,
+                marked_on=date.today(),
+            ),
+        )
+
+
+def _which_family(item: ReviewRow, data: DashboardData) -> None:
+    """ "Payer not on file" / "Payer matches several families": a drop-down of the
+    families (for several, only those the name matched), then Confirm; or "Not a family
+    payment". Either answer is remembered for this payer."""
+    key = f"flow-{item.review_id}"
+    labels = {p.household_id: p.label for p in data.parents}
+    if item.payer_candidates and set(item.payer_candidates) & set(labels):
+        labels = {h: label for h, label in labels.items() if h in item.payer_candidates}
+    payer = item.payer_name or "this payer"
+    st.markdown(f"**Is {escape(payer)} paying for a student's family?**")
+    chosen: str | None = None
+    if labels:
+        ids = list(labels)
+        chosen = _select("Family", ids, format_func=lambda h: labels[h], key=f"{key}-family")
+    confirm, not_family = st.columns(2)
+    if labels and confirm.button("Yes, this family", key=f"{key}-confirm", type="primary"):
+        _save(
+            key,
+            lambda repo: resolve_family_payer(repo, review_id=item.review_id, household_id=chosen),
+        )
+    if not_family.button("Not a family payment", key=f"{key}-not-family"):
+        _save(
+            key,
+            lambda repo: resolve_family_payer(repo, review_id=item.review_id, household_id=None),
+        )
+
+
 def _student_from_another_family(item: ReviewRow) -> None:
     key = f"flow-{item.review_id}"
     state = st.session_state.setdefault(key, {"step": 1})
@@ -604,6 +828,16 @@ def _review_actions(item: ReviewRow, data: DashboardData) -> None:
         _guessed_months(item)
     elif item.kind == "No invoice attached":
         _no_invoice_attached(item)
+    elif item.kind == LESSON_KIND and not data.is_placeholder:
+        _which_teacher(item, data)
+    elif item.kind == "Staff payment" and not data.is_placeholder:
+        _which_payee(item, data)
+    elif item.kind in (PAYER_NOT_ON_FILE_KIND, PAYER_SEVERAL_KIND) and not data.is_placeholder:
+        _which_family(item, data)
+    elif item.kind == PARENT_NAME_KIND and not data.is_placeholder:
+        _parent_name_missing(item)
+    elif item.kind == CASH_PAYMENT_KIND and not data.is_placeholder:
+        _cash_payment(item)
     else:
         accept, reject = st.columns(2)
         # TODO(task: dashboard): call ReviewDecisions.decide, offer Reassign.
@@ -660,6 +894,36 @@ def _show_short_emails(data: DashboardData) -> None:
                 )
 
 
+def _show_cash_paid(data: DashboardData) -> None:
+    """At the bottom of the Review queue: cash/cheque months marked Paid, each with an
+    **Undo** for a mistake (the month goes back to unpaid and its card returns)."""
+    if not data.cash_paid:
+        return
+    st.markdown(
+        '<div class="it-section">Paid by hand</div>'
+        '<div class="it-help">Cash and cheque payments you marked paid. Undo one marked '
+        "by mistake.</div>",
+        unsafe_allow_html=True,
+    )
+    for n, row in enumerate(data.cash_paid):
+        with st.container(border=True, key=f"cashpaid-{n}"):
+            info, action = st.columns([4, 1], vertical_alignment="center")
+            info.markdown(
+                f'<div class="it-issue" style="color:{PALETTE["teal"]}">'
+                f"{escape(row.family)}</div>"
+                f'<div class="it-help">{row.billing_month:%B %Y} invoice · marked paid '
+                f"{row.marked_on:%d %b %Y}</div>",
+                unsafe_allow_html=True,
+            )
+            if action.button("Undo", key=f"cashpaid-undo-{n}"):
+                _save(
+                    f"cashpaid-{n}",
+                    lambda repo, h=row.household_id, m=row.billing_month: undo_cash_paid(  # type: ignore[misc]
+                        repo, household_id=h, billing_month=m
+                    ),
+                )
+
+
 #: Extra width on top of autofit for every table column: about two inches at a standard
 #: 96 pixels per inch.
 EXTRA_COLUMN_WIDTH_PX = 192
@@ -695,6 +959,118 @@ def _table(items: Any) -> None:
                 column: st.column_config.Column(width=px) for column, px in widths.items()
             },
         )
+
+
+#: Invoices matrix cell colours. Semi-transparent, so they read in light and dark mode.
+MATRIX_COLOURS = {
+    MatrixCell.PAID: "rgba(52, 199, 123, .38)",  # green: sent and paid
+    MatrixCell.INVOICED: "rgba(245, 184, 61, .45)",  # yellow: sent, not (fully) paid
+    MatrixCell.TODO: "rgba(255, 99, 99, .28)",  # light red: due or overdue
+}
+
+_MATRIX_CSS = """
+<style>
+.it-matrix-wrap { overflow-x: auto; max-width: 100%; border-radius: 14px;
+  border: 1px solid rgba(128,128,128,.25); }
+.it-matrix { border-collapse: collapse; font-size: .9rem; white-space: nowrap; }
+.it-matrix th, .it-matrix td { padding: .45rem .8rem; text-align: center;
+  border: 1px solid rgba(128,128,128,.18); }
+.it-matrix thead th { font-weight: 700; background: rgba(128,128,128,.08); }
+.it-matrix th[scope="row"] { text-align: left; font-weight: 600; }
+.it-matrix td { font-weight: 700; letter-spacing: .04em; min-width: 6.5rem; }
+.it-matrix .it-week { font-weight: 400; font-size: .78rem; opacity: .7; }
+.it-matrix td.it-unpaid { font-weight: 500; opacity: .8; }
+.it-legend { display: flex; flex-wrap: wrap; gap: 1rem; margin: .2rem 0 .8rem;
+  font-size: .88rem; opacity: .85; }
+.it-swatch { display: inline-block; width: .9rem; height: .9rem; border-radius: 3px;
+  vertical-align: -.12rem; margin-right: .35rem; border: 1px solid rgba(128,128,128,.3); }
+</style>
+"""
+
+
+def _matrix_html(matrix: InvoiceMatrix) -> str:
+    """The Invoices matrix as an HTML table: students down, invoice months across.
+    Every name is escaped."""
+    head = "".join(f'<th scope="col">{m:%b %Y}</th>' for m in matrix.months)
+    body = []
+    for student, cells in matrix.rows:
+        tds = "".join(
+            f'<td style="background:{MATRIX_COLOURS[c]}">{c.value}</td>' if c else "<td></td>"
+            for c in cells
+        )
+        body.append(f'<tr><th scope="row">{escape(student)}</th>{tds}</tr>')
+    return (
+        '<div class="it-matrix-wrap"><table class="it-matrix">'
+        f'<thead><tr><th scope="col">Student</th>{head}</tr></thead>'
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+def _staff_matrix_html(matrix: StaffMatrix) -> str:
+    """The Staff payments matrix as an HTML table: staff down, weeks across. A cell
+    shows what that week's lessons are worth, green once they're all paid; hovering
+    shows the hours and what's unpaid. Every name is escaped."""
+    head = "".join(
+        f'<th scope="col">{m.day} {m:%b}<br><span class="it-week">'
+        f"to {(m + timedelta(days=6)).day} {(m + timedelta(days=6)):%b}</span></th>"
+        for m in matrix.weeks
+    )
+    paid = MATRIX_COLOURS[MatrixCell.PAID]
+    body = []
+    for name, cells in matrix.rows:
+        tds = "".join(
+            "<td></td>"
+            if c is None
+            else f'<td title="{escape(c.detail)}"'
+            + (f' style="background:{paid}"' if c.paid else ' class="it-unpaid"')
+            + f">{escape(c.text)}</td>"
+            for c in cells
+        )
+        body.append(f'<tr><th scope="row">{escape(name)}</th>{tds}</tr>')
+    return (
+        '<div class="it-matrix-wrap"><table class="it-matrix">'
+        f'<thead><tr><th scope="col">Staff</th>{head}</tr></thead>'
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+def _show_staff(matrix: StaffMatrix) -> None:
+    """The Staff payments tab: the weekly matrix (docs/PAYMENTS.md section 5)."""
+    if not matrix.rows:
+        st.info("No staff lessons yet.")
+        return
+    swatch = '<span class="it-swatch" style="background:{}"></span>'
+    st.markdown(
+        _MATRIX_CSS
+        + '<div class="it-legend">'
+        + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.PAID])}Paid: every lesson "
+        "that week is paid</span>"
+        + "<span>Uncoloured: not (fully) paid yet; hover for what's unpaid</span>"
+        + "<span>Blank: no lessons that week</span>"
+        + "<span>Amounts: the week's lessons \u00d7 wage</span></div>"
+        + _staff_matrix_html(matrix),
+        unsafe_allow_html=True,
+    )
+
+
+def _show_invoice_matrix(matrix: InvoiceMatrix) -> None:
+    if not matrix.rows:
+        st.info("No invoices due yet.")
+        return
+    swatch = '<span class="it-swatch" style="background:{}"></span>'
+    st.markdown(
+        _MATRIX_CSS
+        + '<div class="it-legend">'
+        + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.PAID])}PAID: sent, and the "
+        "family's e-transfers cover that month</span>"
+        + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.INVOICED])}INVOICED: sent "
+        "(on time or late), not paid in full yet</span>"
+        + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.TODO])}TODO: not sent "
+        "(due or overdue)</span>"
+        + "<span>Blank: no invoice due that month</span></div>"
+        + _matrix_html(matrix),
+        unsafe_allow_html=True,
+    )
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
@@ -737,9 +1113,9 @@ def main() -> None:
         f'<div class="it-subtitle">{escape(synced)}</div>',
         unsafe_allow_html=True,
     )
-    values = {
+    values: dict[str, tuple[int | str, str | None]] = {
         "overdue": (s.invoices_overdue, f"{s.invoices_past_due} past their due date"),
-        "staff": (s.staff_overdue, f"{s.staff_due} due"),
+        "staff": (money(s.staff_owed_cents), f"Unpaid lessons, {s.staff_owed_to} staff"),
         "review": (s.review_pending, None),
     }
     for col, (key, label, _) in zip(st.columns(3, gap="medium"), _TILES, strict=True):
@@ -762,10 +1138,11 @@ def main() -> None:
                     _show_issue(item)
                     _review_actions(item, data)
         _show_short_emails(data)
+        _show_cash_paid(data)
     with invoices_tab:
-        _table(data.invoices)
+        _show_invoice_matrix(data.invoice_matrix)
     with staff_tab:
-        _table(data.staff)
+        _show_staff(data.staff)
 
 
 if __name__ == "__main__":

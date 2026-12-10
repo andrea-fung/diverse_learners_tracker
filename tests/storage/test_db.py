@@ -24,7 +24,8 @@ EXPECTED_TABLES = {
     "resolved_email_checks",
     "invoice_findings",
     "invoice_email_checks",
-    "staff_payment_findings",
+    "staff_balances",
+    "parent_names",
     "reminder_log",
 }
 
@@ -91,9 +92,39 @@ def test_version_1_database_is_upgraded_in_place(settings: Settings) -> None:
     from invoice_tracking.storage.db import make_engine
 
     engine = make_engine(settings.db_path)
-    assert init_db(engine) == SCHEMA_VERSION == 8
+    assert init_db(engine) == SCHEMA_VERSION == 18
     columns = {c["name"] for c in inspect(engine).get_columns("review_items")}
     assert "issue_key" in columns
-    assert "review_rules" in inspect(engine).get_table_names()
+    tables = set(inspect(engine).get_table_names())
+    assert "review_rules" in tables
+    assert "staff_balances" in tables  # v15
+    assert "staff_payment_findings" not in tables
     with sqlite3.connect(settings.db_path) as conn:
         assert conn.execute("SELECT count(*) FROM review_items").fetchone() == (1,)  # kept
+
+
+def test_first_v17_cash_payments_table_is_rebuilt(settings: Settings) -> None:
+    """A database upgraded to v17 before the card dropped "received" and "method"
+    (10 Dec 2026): the table is rebuilt with ``marked_on``, keeping its marks."""
+    from invoice_tracking.storage.db import make_engine
+
+    engine = make_engine(settings.db_path)
+    init_db(engine)
+    with sqlite3.connect(settings.db_path) as raw:
+        raw.executescript(
+            """
+            DROP TABLE cash_payments;
+            CREATE TABLE cash_payments (
+                household_id TEXT NOT NULL, billing_month TEXT NOT NULL,
+                paid_on TEXT NOT NULL, method TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY (household_id, billing_month));
+            INSERT INTO cash_payments VALUES ('fam-a', '2026-10-01', '2026-11-02', 'cash', 'x');
+            UPDATE schema_meta SET value = '17' WHERE key = 'schema_version';
+            """
+        )
+    assert init_db(engine) == SCHEMA_VERSION
+    with sqlite3.connect(settings.db_path) as raw:
+        columns = [row[1] for row in raw.execute("PRAGMA table_info(cash_payments)")]
+        rows = raw.execute("SELECT * FROM cash_payments").fetchall()
+    assert columns == ["household_id", "billing_month", "marked_on"]
+    assert rows == [("fam-a", "2026-10-01", "2026-11-02")]

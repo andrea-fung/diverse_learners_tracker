@@ -27,7 +27,6 @@ from invoice_tracking.domain.enums import (
     InvoiceStatus,
     ReminderKind,
     ReminderOutcome,
-    StaffPaymentStatus,
 )
 from invoice_tracking.domain.models import OutgoingEmail, Reminder, ReminderRequest
 from invoice_tracking.logging_config import get_logger
@@ -67,7 +66,8 @@ def requests_from_findings(
       level) or the household (family level); ``student_ids`` and ``missing`` (the
       shortfall) say what the email is about. DUE (grace period), sent and late
       findings get none.
-    - One request per OVERDUE staff-payment finding (``staff_id``, period due date).
+    - Staff pay gets **no** reminder: it's a running balance with no due date (decided
+      10 Dec 2026). ``STAFF_NOT_PAID`` stays for reminders already logged.
     - Incomplete email checks get **no** reminder of their own: their gap is already
       an OVERDUE finding above.
 
@@ -87,13 +87,6 @@ def requests_from_findings(
                     due_on=finding.scheduled_on,
                     student_ids=finding.student_ids,
                     missing=finding.shortfall or None,
-                )
-            )
-    for staff in report.staff_findings:
-        if staff.status is StaffPaymentStatus.OVERDUE:
-            requests.append(
-                ReminderRequest(
-                    kind=ReminderKind.STAFF_NOT_PAID, subject_id=staff.staff_id, due_on=staff.due_on
                 )
             )
     requests.sort(key=lambda r: (r.due_on, r.kind.value, r.subject_id))

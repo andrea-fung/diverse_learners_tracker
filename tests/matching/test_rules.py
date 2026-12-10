@@ -19,28 +19,17 @@ def test_thresholds_must_be_ordered() -> None:
 
 
 def test_rule_ids_must_be_unique(rules: MatchingRules) -> None:
-    dup = rules.calendar.staff_paid_patterns[0]
+    dup = rules.email.invoice_subject_patterns[0]
     data = rules.model_dump(mode="json")
     data["email"]["invoice_subject_patterns"].append({"id": dup.id, "pattern": "x"})
     with pytest.raises(ValueError, match="duplicate"):
         MatchingRules.model_validate(data)
 
 
-@pytest.mark.parametrize(
-    ("text", "expected_name"),
-    [("paid Casey", "Casey"), ("Paid Mo and Sammy", "Mo and Sammy")],
-)
-def test_paid_name_pattern_captures_name(
-    rules: MatchingRules, text: str, expected_name: str
-) -> None:
-    rule = next(r for r in rules.calendar.staff_paid_patterns if r.id == "paid_name")
-    m = rule.compile().search(text)
-    assert m is not None
-    assert m.group("name").strip() == expected_name
-
-
-def test_generic_phrase_is_recognised(rules: MatchingRules) -> None:
-    assert any(r.compile().search("staff member paid") for r in rules.calendar.generic_paid_phrases)
+def test_old_calendar_block_is_accepted_and_ignored(rules: MatchingRules) -> None:
+    data = rules.model_dump(mode="json")
+    data["calendar"] = {"staff_paid_patterns": [{"id": "paid_name", "pattern": "paid"}]}
+    assert "calendar" not in MatchingRules.model_validate(data).model_dump()
 
 
 def test_pattern_rule_is_case_insensitive() -> None:
@@ -116,3 +105,80 @@ def test_only_invoice_pdfs_are_invoices(rules: MatchingRules) -> None:
         r"^[\s_-]*invoice.*\.pdf$"
     ]
     assert rules.email.describe_invoice_attachment("My invoice to Alex_October 2026.pdf") is None
+
+
+# ---- payments (docs/PAYMENTS.md sections 3.2 and 4); fictional subjects only
+
+
+def _match(rules: tuple[PatternRule, ...], subject: str) -> tuple[str, str, str] | None:
+    for rule in rules:
+        found = rule.compile().search(subject)
+        if found:
+            return rule.id, found.group("amount"), found.group("name")
+    return None
+
+
+@pytest.mark.parametrize(
+    ("subject", "expected"),
+    [
+        (
+            "Interac e-Transfer: You've received $1,250.00 from PAT Q EXAMPLE and it has "
+            "been automatically deposited.",
+            ("family_auto_deposited", "1,250.00", "PAT Q EXAMPLE"),
+        ),
+        (
+            "Interac e-Transfer: JANE SAMPLE sent you $150.00. Claim your deposit!",
+            ("family_claim", "150.00", "JANE SAMPLE"),
+        ),
+    ],
+)
+def test_family_subjects(rules: MatchingRules, subject: str, expected: tuple[str, ...]) -> None:
+    assert rules.payments is not None
+    assert _match(rules.payments.family_subjects, subject) == expected
+    assert _match(rules.payments.staff_subjects, subject) is None
+
+
+def test_staff_subject(rules: MatchingRules) -> None:
+    assert rules.payments is not None
+    subject = (
+        "Interac e-Transfer: Your $500.00 transfer to SAM TUTOR has been successfully deposited."
+    )
+    assert _match(rules.payments.staff_subjects, subject) == (
+        "staff_deposited",
+        "500.00",
+        "SAM TUTOR",
+    )
+    assert _match(rules.payments.family_subjects, subject) is None
+
+
+def test_other_interac_notices_match_nothing(rules: MatchingRules) -> None:
+    assert rules.payments is not None
+    subject = "Interac e-Transfer: SAM TUTOR received a request to register for PAT EXAMPLE!"
+    assert _match(rules.payments.family_subjects, subject) is None
+    assert _match(rules.payments.staff_subjects, subject) is None
+
+
+def test_staff_bank_sender_ignores_case_and_spacing(rules: MatchingRules) -> None:
+    assert rules.payments is not None
+    assert rules.payments.is_staff_bank("BEEM  credit union")
+    assert not rules.payments.is_staff_bank("PAT Q EXAMPLE")
+
+
+def test_payment_subject_needs_amount_and_name(rules: MatchingRules) -> None:
+    data = rules.model_dump(mode="json")
+    data["payments"]["family_subjects"][0]["pattern"] = r"received \$(?P<amount>\S+)"
+    with pytest.raises(ValueError, match="name"):
+        MatchingRules.model_validate(data)
+
+
+def test_payment_rule_ids_must_be_unique(rules: MatchingRules) -> None:
+    data = rules.model_dump(mode="json")
+    data["payments"]["staff_subjects"][0]["id"] = "family_claim"
+    with pytest.raises(ValueError, match="duplicate"):
+        MatchingRules.model_validate(data)
+
+
+def test_payments_block_is_optional(rules: MatchingRules) -> None:
+    data = rules.model_dump(mode="json")
+    del data["payments"]
+    assert MatchingRules.model_validate(data).payments is None

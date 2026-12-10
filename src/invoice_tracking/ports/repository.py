@@ -17,20 +17,27 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
-from invoice_tracking.domain.enums import Confidence, ReviewDecision, Source
+from invoice_tracking.domain.enums import Confidence, LessonStatus, ReviewDecision, Source
 from invoice_tracking.domain.models import (
+    NOT_A_FAMILY_TARGET,
+    OWNER_TARGET,
+    Attendance,
+    CashPayment,
+    FamilyPayment,
+    FamilyPaymentFinding,
     Invoice,
     InvoiceEmailCheck,
     InvoiceFinding,
     InvoiceSentEvent,
+    LessonRecord,
     ParsedMatch,
     RawEmail,
     Reminder,
     ReviewItem,
     SourceRef,
     Staff,
+    StaffBalance,
     StaffPayment,
-    StaffPaymentFinding,
     Student,
     StudentInvoiceSent,
 )
@@ -52,8 +59,13 @@ def invoice_email_key(event: InvoiceSentEvent) -> str:
 
 
 def staff_payment_key(payment: StaffPayment) -> str:
-    """``<calendar event id>:<staff id | unmatched>``."""
-    return f"{payment.calendar_event_id}:{payment.match.target_id or 'unmatched'}"
+    """The confirmation email's ID: one payment per email."""
+    return payment.email_message_id
+
+
+def family_payment_key(payment: FamilyPayment) -> str:
+    """The e-transfer email's ID: one payment per email."""
+    return payment.email_message_id
 
 
 def review_ref_student_invoice(event: StudentInvoiceSent) -> SourceRef:
@@ -72,9 +84,53 @@ def review_ref_invoice_months(event: InvoiceSentEvent) -> SourceRef:
 
 
 def review_ref_staff_payment(payment: StaffPayment) -> SourceRef:
+    return SourceRef(source=Source.GMAIL, source_id=f"staff_payment:{staff_payment_key(payment)}")
+
+
+def review_ref_family_payment(payment: FamilyPayment) -> SourceRef:
+    """ "Payer not on file" / "Payer matches several families" (docs/PAYMENTS.md 6.2)."""
+    return SourceRef(source=Source.GMAIL, source_id=f"family_payment:{family_payment_key(payment)}")
+
+
+def counts_as_family_payment(payment: FamilyPayment) -> bool:
+    """False for a payment answered "not a family payment" in review."""
+    return payment.match.target_id != NOT_A_FAMILY_TARGET
+
+
+#: Rule ID of the "Cash/cheque payment" review item (one per household and month).
+CASH_PAYMENT = "cash_payment"
+
+
+def review_ref_cash_payment(household_id: str, billing_month: date) -> SourceRef:
+    """ "Cash/cheque payment" for one family and invoice month (docs/PAYMENTS.md
+    section 8): has the money arrived?"""
     return SourceRef(
-        source=Source.CALENDAR, source_id=f"staff_payment:{staff_payment_key(payment)}"
+        source=Source.MANUAL_REVIEW,
+        source_id=f"cash_payment:{household_id}:{billing_month:%Y-%m}",
     )
+
+
+def review_ref_lesson(lesson: LessonRecord) -> SourceRef:
+    """ "Which staff member taught this?" for one lesson (docs/PAYMENTS.md section 5.3)."""
+    return SourceRef(source=Source.CALENDAR, source_id=f"lesson:{lesson.event_id}")
+
+
+#: Rule ID of the "Parent name missing" review item (one per household).
+PARENT_NAME_MISSING = "parent_name_missing"
+
+
+def review_ref_parent_name(household_id: str) -> SourceRef:
+    """ "Parent name missing" for one household: TutorBird has no parent's name for it."""
+    return SourceRef(source=Source.TUTORBIRD_ZAPIER_TABLES, source_id=f"parent_name:{household_id}")
+
+
+def lesson_after_review(lesson: LessonRecord, match: ParsedMatch) -> LessonRecord:
+    """A lesson under review, once answered: taught by the staff member (or the owner)
+    in ``match``."""
+    if not lesson.needs_review:
+        return lesson
+    status = LessonStatus.OWNER if match.target_id == OWNER_TARGET else LessonStatus.STAFF
+    return lesson.model_copy(update={"match": match, "status": status})
 
 
 #: Prefixes of review items that point at an evidence row (``review_ref_*``). Only
@@ -83,7 +139,9 @@ EVIDENCE_REVIEW_PREFIXES = (
     "student_invoice:",
     "invoice_email:",
     "staff_payment:",
+    "family_payment:",
     "invoice_months:",
+    "lesson:",
 )
 
 #: Rule ID of the "months guessed from the send date" review item (rule 3c).
@@ -164,6 +222,20 @@ class Repository(Protocol):
         ...
 
     def upsert_staff_payments(self, payments: Iterable[StaffPayment]) -> UpsertResult: ...
+    def upsert_family_payments(self, payments: Iterable[FamilyPayment]) -> UpsertResult: ...
+    def replace_lessons(
+        self, start: datetime, end: datetime, lessons: Iterable[LessonRecord]
+    ) -> UpsertResult:
+        """Store the lessons read from the calendar for ``[start, end)``: new and changed
+        ones are written, and stored lessons starting in that window that aren't in
+        ``lessons`` (deleted from the calendar, or no longer lessons) are removed."""
+        ...
+
+    def replace_attendance(self, records: Iterable[Attendance]) -> UpsertResult:
+        """Store TutorBird's attendance: the Table is read whole on every sync, so rows
+        no longer in it are removed."""
+        ...
+
     def add_review_items(self, items: Iterable[ReviewItem]) -> UpsertResult:
         """Insert new review items; never reset a decision. A SUPERSEDED item offered
         again is reopened as PENDING with the new match (counted as ``updated``)."""
@@ -193,8 +265,22 @@ class Repository(Protocol):
         """``(household_id, address)`` noted in review to add in TutorBird, oldest first."""
         ...
 
+    def drop_replaced_parent_names(self) -> int:
+        """Delete typed parent names of families TutorBird now gives a parent name for
+        (``parent_names_replaced``). Returns how many were deleted."""
+        ...
+
+    def list_parent_names(self) -> dict[str, str]:
+        """``{household_id: name}`` typed in review for families TutorBird gives no
+        parent name for. ``list_students`` already applies them."""
+        ...
+
     def list_resolved_email_checks(self) -> set[str]:
         """Message IDs of short emails the manager marked "Resolved"."""
+        ...
+
+    def list_cash_payments(self) -> Sequence[CashPayment]:
+        """Cash/cheque families' months marked Paid, by household then month."""
         ...
 
     def supersede_review_items(self, review_ids: Iterable[str]) -> int:
@@ -203,7 +289,11 @@ class Repository(Protocol):
         ...
 
     # ---- reads -----------------------------------------------------------------
-    def list_students(self) -> Sequence[Student]: ...
+    def list_students(self) -> Sequence[Student]:
+        """Every student, with parent names typed in review filled in where TutorBird
+        has none (``apply_parent_names``)."""
+        ...
+
     def list_staff(self) -> Sequence[Staff]: ...
     def list_invoices(self, since: date | None = None) -> Sequence[Invoice]: ...
 
@@ -225,6 +315,24 @@ class Repository(Protocol):
         self, since: date | None = None, *, accepted_only: bool = True
     ) -> Sequence[StaffPayment]: ...
 
+    def list_family_payments(
+        self, since: date | None = None, *, accepted_only: bool = True
+    ) -> Sequence[FamilyPayment]:
+        """``since`` filters on ``paid_on``. ``accepted_only``: payments whose family is
+        known (found, or answered in review), with that family; payments answered "not
+        a family payment" and unanswered ones are left out."""
+        ...
+
+    def list_lessons(
+        self, since: datetime | None = None, *, accepted_only: bool = True
+    ) -> Sequence[LessonRecord]:
+        """Lessons starting at or after ``since``, oldest first. ``accepted_only``:
+        lessons that needed review appear only once answered, with the answer
+        (``lesson_after_review``); "not a lesson" and unanswered ones are left out."""
+        ...
+
+    def list_attendance(self) -> Sequence[Attendance]: ...
+
     def list_review_items(
         self, decision: ReviewDecision | None = ReviewDecision.PENDING
     ) -> Sequence[ReviewItem]: ...
@@ -233,8 +341,9 @@ class Repository(Protocol):
     def replace_findings(
         self,
         invoice_findings: Iterable[InvoiceFinding],
-        staff_findings: Iterable[StaffPaymentFinding],
+        staff_balances: Iterable[StaffBalance],
         email_checks: Iterable[InvoiceEmailCheck] = (),
+        family_findings: Iterable[FamilyPaymentFinding] = (),
     ) -> None:
         """Atomically replace the current findings (and email checks) with a fresh
         reconcile result."""
@@ -242,7 +351,8 @@ class Repository(Protocol):
 
     def list_invoice_findings(self) -> Sequence[InvoiceFinding]: ...
     def list_invoice_email_checks(self) -> Sequence[InvoiceEmailCheck]: ...
-    def list_staff_payment_findings(self) -> Sequence[StaffPaymentFinding]: ...
+    def list_staff_balances(self) -> Sequence[StaffBalance]: ...
+    def list_family_payment_findings(self) -> Sequence[FamilyPaymentFinding]: ...
 
     # ---- reminders -------------------------------------------------------------
     def last_sent_reminder(self, dedupe_key: str) -> Reminder | None:
@@ -258,6 +368,12 @@ class Repository(Protocol):
     # ---- metadata --------------------------------------------------------------
     def get_last_sync_at(self) -> datetime | None: ...
     def set_last_sync_at(self, when: datetime) -> None: ...
+    def get_payments_synced_at(self) -> datetime | None:
+        """When payment emails were last read in full (their own window, so a database
+        that synced before payments were read still gets their history once)."""
+        ...
+
+    def set_payments_synced_at(self, when: datetime) -> None: ...
 
 
 @runtime_checkable
@@ -285,6 +401,21 @@ class ReviewDecisions(Protocol):
 
     def resolve_email_check(self, email_message_id: str) -> None:
         """Mark a short email "Resolved": it leaves the incomplete-emails list for good."""
+        ...
+
+    def mark_cash_payment(self, payment: CashPayment) -> None:
+        """Record a cash/cheque family's month as paid in full (replaces an earlier
+        mark for the same family and month)."""
+        ...
+
+    def unmark_cash_payment(self, household_id: str, billing_month: date) -> None:
+        """Undo a mark made by mistake. Its "Cash/cheque payment" item is closed as
+        SUPERSEDED, so the next reconcile reopens it if the month is still unpaid."""
+        ...
+
+    def set_parent_name(self, household_id: str, name: str) -> None:
+        """Use ``name`` as the parent of a family TutorBird gives none for (replaces an
+        earlier one). Raises ``ValueError`` if blank."""
         ...
 
     def count_invoices_as_sent(self, email_message_id: str, invoices: int) -> None:

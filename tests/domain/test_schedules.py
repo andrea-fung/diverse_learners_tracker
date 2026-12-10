@@ -5,7 +5,6 @@ from datetime import date
 import pytest
 from pydantic import ValidationError
 
-from invoice_tracking.domain.enums import PayPeriodKind
 from invoice_tracking.domain.schedules import (
     EveryNWeeksSchedule,
     InvoiceScheduleBook,
@@ -13,10 +12,8 @@ from invoice_tracking.domain.schedules import (
     # SemiMonthlySchedule,  (semi-monthly disabled)
     Weekday,
     WeeklySchedule,
-    pay_periods,
     scheduled_dates,
 )
-from tests.todo import todo
 
 BOOK = InvoiceScheduleBook.from_config(
     {
@@ -142,18 +139,3 @@ def test_scheduled_dates_every_n_weeks_window_starting_mid_cycle() -> None:
 
 def test_scheduled_dates_empty_window() -> None:
     assert scheduled_dates(MonthlySchedule(day=1), date(2026, 11, 2), date(2026, 11, 1)) == []
-
-
-@todo
-def test_monthly_pay_periods() -> None:
-    periods = pay_periods(PayPeriodKind.MONTHLY, date(2026, 10, 1), date(2026, 10, 31))
-    assert [(p.start, p.end) for p in periods] == [(date(2026, 10, 1), date(2026, 10, 31))]
-
-
-@todo
-def test_semi_monthly_pay_periods_split_on_the_15th() -> None:
-    periods = pay_periods(PayPeriodKind.SEMI_MONTHLY, date(2027, 2, 1), date(2027, 2, 28))
-    assert [(p.start, p.end) for p in periods] == [
-        (date(2027, 2, 1), date(2027, 2, 15)),
-        (date(2027, 2, 16), date(2027, 2, 28)),
-    ]

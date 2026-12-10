@@ -13,6 +13,7 @@ secrets/*
 # ---- Personal config (real names / schedules) ------------------------------
 config/staff.yaml
 config/invoice_schedules.yaml
+config/payment_method.yaml
 
 # ---- Local data (contains personal data) -----------------------------------
 data/*

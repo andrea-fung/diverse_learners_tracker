@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -11,13 +11,17 @@ from invoice_tracking.domain.enums import (
     Confidence,
     InvoiceMatchLevel,
     InvoiceStatus,
+    LessonStatus,
     ReviewDecision,
     Source,
 )
 from invoice_tracking.domain.households import HouseholdIndex
+from invoice_tracking.domain.lessons import MonthlyAttendance
 from invoice_tracking.domain.models import (
+    Attendance,
     InvoiceFinding,
     InvoiceSentEvent,
+    LessonRecord,
     ParsedMatch,
     ReviewItem,
     SourceRef,
@@ -36,8 +40,9 @@ from invoice_tracking.services.reconciliation import (
     due_by_billing_month,
     family_due_dates,
     match_student_invoices,
+    only_attended,
 )
-from invoice_tracking.settings import Settings, load_config
+from invoice_tracking.settings import ReconciliationRules, Settings, load_config
 from tests.fakes import FakeClock, InMemoryRepository
 from tests.fakes.fixtures import load_models
 
@@ -56,7 +61,7 @@ def _finding(family_id: str, status: InvoiceStatus) -> InvoiceFinding:
 
 def test_report_filters_overdue() -> None:
     findings = (_finding("a", InvoiceStatus.OVERDUE), _finding("b", InvoiceStatus.SENT_ON_TIME))
-    report = ReconciliationReport(invoice_findings=findings, staff_findings=())
+    report = ReconciliationReport(invoice_findings=findings)
     assert [f.family_id for f in report.overdue_invoices] == ["a"]
 
 
@@ -666,10 +671,21 @@ def store(repo: InMemoryRepository) -> InMemoryRepository:
     return repo
 
 
-def _reconcile(settings: Settings, repo: InMemoryRepository, clock: FakeClock):  # type: ignore[no-untyped-def]
-    config = load_config(settings)
+def _reconcile(  # type: ignore[no-untyped-def]
+    settings: Settings,
+    repo: InMemoryRepository,
+    clock: FakeClock,
+    window: ReconciliationRules | None = None,
+):
+    """Reconcile with the repo's rules, but a fixed window (120 days, no start date) by
+    default, so these tests don't depend on the business's ``start_on``."""
+    rules = load_config(settings).rules
+    window = window or ReconciliationRules(lookback_days=120, start_on=None)
     return ReconciliationService(
-        repository=repo, rules=config.rules, schedules=MONTHLY_1ST, clock=clock
+        repository=repo,
+        rules=rules.model_copy(update={"reconciliation": window}),
+        schedules=MONTHLY_1ST,
+        clock=clock,
     ).run()
 
 
@@ -695,13 +711,46 @@ def test_window_is_the_lookback_period(
     assert max(f.scheduled_on for f in report.invoice_findings) == NOV1  # Dec 1 is future
 
 
+def test_no_due_date_before_start_on(
+    settings: Settings, store: InMemoryRepository, clock: FakeClock
+) -> None:
+    """A long window still never reaches back before ``start_on``."""
+    window = ReconciliationRules(lookback_days=184, start_on=date(2026, 10, 1))
+    report = _reconcile(settings, store, clock, window)
+    assert min(f.scheduled_on for f in report.invoice_findings) == date(2026, 10, 1)
+
+
+def test_window_start() -> None:
+    today = date(2026, 12, 31)
+    assert ReconciliationRules(lookback_days=184).window_start(today) == date(2026, 6, 30)
+    floored = ReconciliationRules(lookback_days=184, start_on=date(2026, 9, 1))
+    assert floored.window_start(today) == date(2026, 9, 1)
+    assert floored.window_start(date(2027, 6, 1)) == date(2026, 11, 29)  # floor passed
+
+
+def test_184_days_always_hold_6_monthly_due_dates() -> None:
+    """The default window holds six due dates on the 1st, whatever the day of the year."""
+    rules = ReconciliationRules()
+    day = date(2026, 1, 1)
+    while day.year == 2026:
+        start = rules.window_start(day)
+        firsts = [
+            date(y, m, 1)
+            for y in (2025, 2026)
+            for m in range(1, 13)
+            if start <= date(y, m, 1) <= day
+        ]
+        assert len(firsts) >= 6, day
+        day += timedelta(days=1)
+
+
 def test_findings_and_email_checks_are_saved(
     settings: Settings, store: InMemoryRepository, clock: FakeClock
 ) -> None:
     report = _reconcile(settings, store, clock)
     assert list(store.list_invoice_findings()) == list(report.invoice_findings)
     assert list(store.list_invoice_email_checks()) == list(report.email_checks)
-    assert report.staff_findings == ()  # staff side not built yet
+    assert report.staff_balances == ()  # no staff roster here
 
 
 def test_only_emails_whose_gap_is_still_open_are_short(
@@ -824,3 +873,92 @@ def test_family_finding_keeps_the_first_and_last_send() -> None:
     )
     (f,) = findings
     assert (f.found, f.sent_on, f.last_sent_on) == (2, date(2026, 10, 30), date(2026, 11, 5))
+
+
+# ---- only students who had a lesson that month are expected (invoices.lessons_from)
+
+
+def _attendance(attended: set[tuple[str, date]], covered: set[date]) -> MonthlyAttendance:
+    return MonthlyAttendance(frozenset(attended), frozenset(covered))
+
+
+def test_only_attended_drops_students_without_a_lesson_that_month() -> None:
+    due = {NOV1: ("a", "j"), DEC1: ("a", "j")}  # bill October and November
+    seen = _attendance({("a", OCT), ("j", OCT), ("j", date(2026, 11, 1))}, {OCT, NOV1})
+    kept = only_attended(due, seen, billing_month=BillingMonth.PREVIOUS, lessons_from=SEP)
+    assert kept == {NOV1: ("a", "j"), DEC1: ("j",)}
+
+
+def test_only_attended_drops_a_due_date_nobody_attended() -> None:
+    seen = _attendance(set(), {OCT})  # the calendar has October, but nobody came
+    kept = only_attended(BOTH, seen, billing_month=BillingMonth.PREVIOUS, lessons_from=SEP)
+    assert kept == {}
+
+
+def test_only_attended_keeps_months_the_calendar_does_not_cover() -> None:
+    """No lessons at all for October (calendar not synced): the schedule decides."""
+    seen = _attendance(set(), {SEP})
+    kept = only_attended(BOTH, seen, billing_month=BillingMonth.PREVIOUS, lessons_from=SEP)
+    assert kept == BOTH
+
+
+def test_only_attended_keeps_months_before_lessons_from() -> None:
+    seen = _attendance(set(), {OCT})
+    later = date(2026, 11, 15)  # the day is ignored: from November
+    assert (
+        only_attended(BOTH, seen, billing_month=BillingMonth.PREVIOUS, lessons_from=later) == BOTH
+    )
+    assert only_attended(BOTH, seen, billing_month=BillingMonth.PREVIOUS, lessons_from=None) == BOTH
+
+
+def test_service_expects_only_students_who_had_a_lesson(
+    settings: Settings, store: InMemoryRepository, clock: FakeClock
+) -> None:
+    """October: s1 had a lesson, s2 was only absent with notice. September: s1 came,
+    s2 had nothing. November: s2 was absent without notice, which is billable."""
+
+    def lesson(event_id: str, day: date, who: str, status: LessonStatus) -> LessonRecord:
+        return LessonRecord(
+            event_id=event_id,
+            starts_at=datetime(day.year, day.month, day.day, 12, tzinfo=UTC),
+            minutes=60,
+            status=status,
+            students=(f"Student {who}",),
+            match=ParsedMatch(
+                target_id=None, score=1.0, confidence=Confidence.HIGH, source_text="", rule_id="t"
+            ),
+        )
+
+    store.replace_lessons(
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2027, 1, 1, tzinfo=UTC),
+        [
+            lesson("e1", date(2026, 10, 7), "s1", LessonStatus.OWNER),
+            lesson("e2", date(2026, 10, 7), "s2", LessonStatus.ABSENT),
+            lesson("e3", date(2026, 9, 9), "s1", LessonStatus.STAFF),
+            lesson("e4", date(2026, 11, 4), "s2", LessonStatus.ABSENT),
+        ],
+    )
+    store.replace_attendance(
+        [Attendance(student_id="s2", event_on=date(2026, 10, 7), attendance="Absent, notice given")]
+    )
+    rules = load_config(settings).rules
+    rules = rules.model_copy(
+        update={
+            "reconciliation": ReconciliationRules(lookback_days=120, start_on=None),
+            "invoices": rules.invoices.model_copy(update={"lessons_from": SEP}),
+        }
+    )
+    clock.current = datetime(2026, 12, 12, 12, tzinfo=UTC)  # Dec 1 has passed
+    report = ReconciliationService(
+        repository=store, rules=rules, schedules=MONTHLY_1ST, clock=clock
+    ).run()
+    rows = {(f.scheduled_on, f.subject_id): f.status for f in report.invoice_findings}
+    assert rows[(NOV1, "s1")] is InvoiceStatus.SENT_ON_TIME
+    assert (NOV1, "s2") not in rows  # only absent with notice in October
+    assert rows[(date(2026, 10, 1), "s1")] is InvoiceStatus.SENT_ON_TIME
+    assert (date(2026, 10, 1), "s2") not in rows  # no September lesson
+    # August (due Sep 1) is before lessons_from: both still expected
+    assert rows[(date(2026, 9, 1), "s2")] is InvoiceStatus.OVERDUE
+    # November: absent without notice is billable, so s2 is expected (and overdue)
+    assert rows[(DEC1, "s2")] is InvoiceStatus.OVERDUE

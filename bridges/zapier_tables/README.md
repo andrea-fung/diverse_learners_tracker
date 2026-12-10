@@ -1,7 +1,8 @@
 # Zapier Tables bridge
 
-TutorBird has no API, so its Zapier triggers write new invoices, family payments and
-students into three **Zapier Tables**. Tables steps don't use Zapier tasks. Zapier Tables
+TutorBird has no API, so its Zapier triggers write new invoices and students into two
+**Zapier Tables** (no payments Table: payments are planned from e-transfer emails,
+`docs/PAYMENTS.md`). Tables steps don't use Zapier tasks. Zapier Tables
 has no REST API, but the official **Zapier SDK** (JavaScript/TypeScript only) can list
 records. This folder is a minimal Node script that the Python app runs as a subprocess.
 See [ADR 0002](../../docs/adr/0002-tutorbird-access-via-zapier-tables.md).
@@ -24,7 +25,8 @@ package is instead.
 Put the resulting client ID and secret in the data home's `.env`
 (`~/Library/Application Support/Diverse-learners/Invoice Tracker/.env`) as
 `INVOICE_TRACKING_ZAPIER_CLIENT_ID` / `INVOICE_TRACKING_ZAPIER_CLIENT_SECRET`, along with
-the two table IDs (`INVOICE_TRACKING_ZAPIER_TABLE_*`). `invoice-tracking` reads that file
+the table IDs (`INVOICE_TRACKING_ZAPIER_TABLE_*`: invoices, students, and the optional
+attendance). `invoice-tracking` reads that file
 and passes the client ID and secret to `read.mjs` in its environment. The bridge doesn't
 read any `.env` itself (since Dec 2026, when the data moved to the data home).
 
@@ -56,6 +58,14 @@ The only source of students (there is no students CSV). The fields the code read
 `ZAPIER_STUDENT_FIELDS` in `src/invoice_tracking/connectors/tutorbird/zapier_tables.py`.
 
 Payments are not tracked, so there is no payments Table (decided Dec 2026).
+
+### `attendance` Table (optional, 9 Dec 2026)
+
+`Tutorbird_attendance`, written by a TutorBird attendance Zap: `event_id` (TutorBird's
+lesson ID), `student_id`, `family_id`, `event_date` (date and time) and `attendance`
+(e.g. "Absent, notice given"). Mapped in `ZAPIER_ATTENDANCE_FIELDS`. Several records
+for the same lesson and student are fine: the last one read wins. Used only to decide
+whether an absent lesson is paid (`docs/PAYMENTS.md` section 5.4).
 
 ## Contract
 

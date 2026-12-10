@@ -361,6 +361,33 @@ Put the launcher in a new package, `src/invoice_tracking/desktop/`.
   - has a **Retry** button, wired through pywebview's `js_api`.
 - Closing the window quits the app (normal single-window Mac behaviour).
 - The default web browser never opens.
+- **Invoices tab: a matrix** (Dec 2026). The dashboard change shows in the app and in
+  the browser (`invoice-tracking dashboard`); the installed app shows it after
+  `make app` and replacing the copy in Applications (`make update` on the real
+  tracker).
+  - One row per student (by name; two students with the same name also show their
+    family), one column per invoice month, oldest first. The month is the one billed:
+    due 1 Nov is the October invoice.
+  - **PAID**, green: sent, and the family's e-transfers cover that month (built 9 Dec
+    2026, [PAYMENTS.md](PAYMENTS.md) section 6.3).
+  - **INVOICED**, yellow: sent, on time or late, not paid in full yet.
+  - **TODO**, light red: not sent, due (grace period) or overdue. If a student has
+    several due dates billing the same month and any isn't sent, the cell is TODO.
+  - Blank: no invoice due for that student that month.
+  - **The latest 6 months** (decided Dec 2026; `dashboard.matrix_months` in
+    `rules.yaml`). Columns fill up to 6, then the oldest drops off as each new month
+    arrives. Reconcile keeps enough data for that (`reconciliation.lookback_days: 184`
+    always holds 6 monthly due dates), but never tracks a due date before
+    `reconciliation.start_on` (1 Sep 2026), so the matrix doesn't reach back before the
+    tracker's emails start. With that start date: Aug–Nov now, Aug–Dec from 1 Jan,
+    Aug–Jan from 1 Feb, then Sep–Feb from 1 Mar. A month that drops off is gone from the
+    tiles and reminders too, even if its cells were TODO.
+  - Paid is decided per family and month: every sibling's sent cell turns green
+    together. Cash and cheque payments are marked
+    **Paid** by hand from the Review queue ([PAYMENTS.md](PAYMENTS.md) section 8).
+  - Built in `dashboard/view_model.py` (`InvoiceMatrix`, `invoice_matrix`) and drawn
+    as an HTML table in `dashboard/app.py` (`MATRIX_COLOURS`). It replaced the list of
+    overdue and due rows; the tiles still count them.
 
 ## 7. Packaging (PyInstaller)
 
@@ -525,7 +552,7 @@ launchd job, which need this project folder, Python and Node on that Mac.
 |---|---|---|
 | **A. A separate tracker** | Another Mac runs its own copy of the full setup: CLI, Node bridge, launchd job and app, with its own data home. | **Chosen**, for the same business, with that Mac as the real tracker (12.2). |
 | **B. One shared tracker, edited from both Macs** | Both people see the same data and can both save changes, such as review decisions. | **Set aside** (below). |
-| **C. A hand-over** | The tracker moves to a new Mac and the old one stops. | Part of the chosen setup: the real data moves to the other Mac once (12.3, step 4). |
+| **C. A hand-over** | The tracker moves to a new Mac with its data, and the old one stops. | Not needed: the other Mac starts with a new database built from the sources, and this Mac keeps its data as a test copy (12.3). |
 
 **Why case B was set aside.** For both Macs to edit the same data, the data has to be in one
 place they can both reach. The requirement was that the other Mac can make changes **even
@@ -554,7 +581,8 @@ ADR first.
   the manager would get every reminder twice. On the development Mac: no launchd job
   (`make uninstall-schedule` if it was installed), and `remind` stays a dry run.
 - **Review decisions that count are made on the real tracker.** The development Mac's
-  database is a test copy. Decisions made there never reach the other Mac.
+  database is a test copy. Decisions made there never reach the other Mac, and the data
+  isn't moved across, so earlier decisions are made again there (12.3, step 7).
 - **Code changes are made only on the development Mac.** The real tracker never edits
   the project folder. `make update` stops if it finds local changes, so an update never
   overwrites or merges anything.
@@ -618,25 +646,67 @@ On the **other Mac**, unless a step says otherwise:
    private, that Mac needs a GitHub login with access to it. Then, in the project folder:
    `make install`, `make bridge-install`, `make app`, and drag the app from `dist` into
    Applications. From then on, `make update` does all of this.
-3. **Close the tracker on both Macs** before step 4: quit DL Tracker, and on this Mac
-   `make uninstall-schedule` if the launchd job was installed.
-4. **Move the real data across** from this Mac: copy the whole `Invoice Tracker` data
-   home (`~/Library/Application Support/Diverse-learners/Invoice Tracker/`) to the same
-   place on the other Mac. It brings the database with every review decision, `.env`,
-   `config/` and the Gmail app file. Use AirDrop or a USB drive, never email or chat,
-   because it holds the database and secrets. Then **delete `secrets/gmail_token.json`** on
-   the other Mac: a sign-in is never copied between Macs (step 5).
-5. **Gmail**: `invoice-tracking auth gmail`, signed in as the business mailbox (the same
-   one this Mac used). Then `invoice-tracking auth test-email`. If the Google consent
+3. **Its own settings**, in its data home
+   (`~/Library/Application Support/Diverse-learners/Invoice Tracker/`, created the first time
+   the app opens or any `invoice-tracking` command runs; `home show` prints where):
+   - `.env`: start from `.env.example` and fill it in: the Zapier client ID and secret,
+     the table IDs, the manager's email and the calendar names. The values are the same as
+     this Mac's; type or paste them on that Mac, never send them by email or chat.
+   - `secrets/gmail_client_secret.json`: the same Google OAuth client file as this Mac's.
+     Bring it across by AirDrop or a USB drive.
+   - `config/staff.yaml` and `config/invoice_schedules.yaml`: the real lists, replacing the
+     fictional ones. Copying this Mac's two files across is the simplest.
+4. **Gmail**: `invoice-tracking auth gmail`, signed in as the business mailbox (the same
+   one this Mac uses). Then `invoice-tracking auth test-email`. If the Google consent
    screen is in Testing mode, the mailbox must be a test user (it already is), and Google
    ends the sign-in after 7 days, so publish the consent screen (In production) for a
    sign-in that lasts.
-6. **Calendar**: the first `sync` asks for calendar access on the other Mac. Grant **Full
-   Calendar Access** there, as in the README.
-7. **Check**: `invoice-tracking home show`, `invoice-tracking config-check`, one dry run
-   (`invoice-tracking run`), then the app. The manual checks in section 10 apply.
-8. **Schedule**: `make install-schedule` on the other Mac only. It's now the one Mac that
-   sends reminders.
+5. **Calendar** (the TutorBird lessons, [PAYMENTS.md](PAYMENTS.md) section 5.3): add the
+   Google account in System Settings → Internet Accounts with Calendars on, tick the
+   lessons calendar in the Calendar app, and put its name in `.env`
+   (`INVOICE_TRACKING_CALENDAR_NAMES`; empty means the sync skips the calendar). Then run
+   `invoice-tracking lessons --days 30` **in Terminal.app** and allow **Full Calendar
+   Access** when macOS asks (the only kind that can read events; the tracker never
+   changes the calendar). It shows each staff member's lessons and hours.
+6. **First run, with a new database**: `invoice-tracking home show`,
+   `invoice-tracking config-check`, then one dry run (`invoice-tracking run`). The data is
+   not moved from this Mac (decided Dec 2026), so this run builds the database from the
+   sources: every record in the Zapier Tables, and Gmail from 186 days back (`lookback_days`
+   plus `early_days`). Then open the
+   app. The manual checks in section 10 apply.
+7. **Decide the review items again** on the other Mac. Review decisions made on this Mac,
+   and the addresses it remembers, stay in this Mac's database. Until they're decided
+   there, the other Mac's dashboard can show invoices as not sent that this Mac counts as
+   sent.
+8. **Schedule** (the launchd job), on the other Mac only. It's the one Mac that sends
+   reminders. The launchd job isn't installed on the development Mac (checked Dec 2026),
+   so there's nothing to remove here.
+   1. **Install it**: `make install-schedule` from the project folder. It runs
+      `invoice-tracking run` (sync → reconcile → remind) every 5 days, from the project's
+      `.venv`, so `make update` changes what it runs without reinstalling it. The first
+      run is 5 days after installing (`RunAtLoad` is off). If the Mac is asleep at that
+      moment, the job runs when it wakes.
+   2. **Check it's loaded**: `launchctl print gui/$(id -u)/com.invoicetracking.run | head`
+      shows the job. "Could not find service" means it isn't installed.
+   3. **Try it now, without waiting 5 days**:
+      `launchctl kickstart gui/$(id -u)/com.invoicetracking.run`, then read
+      `~/Library/Logs/Diverse-learners/Invoice Tracker/run.out.log` and `run.err.log`.
+      This is the real test of **Calendar access**. The job runs without Terminal, so the
+      permission granted to Terminal in step 5 doesn't cover it. If `run.err.log` shows
+      calendar access was refused, allow the project's Python in System Settings →
+      Privacy & Security → Calendars (Full Calendar Access), then kickstart again.
+      Until then the sync report shows a calendar error each run; everything else (Gmail,
+      TutorBird, reminders) still runs, and a calendar failure doesn't make the next run
+      re-read old email.
+   4. **Turn on real reminders** only once the dry runs look right: add
+      `INVOICE_TRACKING_DRY_RUN=false` to that Mac's `.env`. Until then every run, by hand
+      or scheduled, only says what it would send. The next scheduled run (or a kickstart)
+      sends for real. Check the first one in the logs, and with the manager.
+   5. **To stop it**: `make uninstall-schedule`. Do this before the tracker moves to a
+      different Mac, so only one Mac ever sends reminders.
+
+   Not yet tested end to end (Dec 2026): the job has never been installed, and no test
+   covers the template or `make install-schedule`. Steps 3 and 4 are that check.
 9. **This Mac becomes the development Mac**: keep its data home as a test copy, with no
    launchd job, and leave `INVOICE_TRACKING_DRY_RUN` on (the default), so `remind` never
    sends. Syncing here is fine: it only reads TutorBird and Gmail.
@@ -675,7 +745,8 @@ Nothing in the data home is touched except the two rule files.
 - [x] The decision on whose data, and why shared editing was set aside (12.1).
 - [x] `make update` (`scripts/update_tracker.sh`) for the real tracker's Mac.
 - [x] `invoice-tracking home update-rules`, with backups and `--check`.
-- [ ] The other Mac set up following 12.3, and checked with section 10's manual list.
+- [ ] The other Mac set up following 12.3 (its own new database), review items decided
+      there, and checked with section 10's manual list.
 - [ ] One release done end to end (12.4), to confirm `make update` on the other Mac.
 - [ ] A short setup guide for the person using the other Mac, following 12.3 and 12.4,
       with no secrets in it.

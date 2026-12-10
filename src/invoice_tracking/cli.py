@@ -5,6 +5,7 @@ Each stage runs on its own::
 
     invoice-tracking init-db        # create/upgrade the SQLite schema
     invoice-tracking config-check   # validate every config file
+    invoice-tracking lessons        # read the lessons calendar: hours per staff member
     invoice-tracking sync           # pull TutorBird, Gmail and Calendar into the store
     invoice-tracking reconcile      # compute on-time / late / overdue findings
     invoice-tracking remind         # email the manager about overdue items (dry run by default)
@@ -25,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -36,7 +38,7 @@ from invoice_tracking.domain.models import Reminder, ReminderRequest
 from invoice_tracking.domain.schedules import InvoiceScheduleBook
 from invoice_tracking.home import MigrationError, describe_home, migrate_home, update_rules
 from invoice_tracking.logging_config import configure_logging, get_logger
-from invoice_tracking.ports import EmailSender, Repository
+from invoice_tracking.ports import CalendarSource, EmailSender, Repository
 from invoice_tracking.services.reconciliation import ReconciliationReport, ReconciliationService
 from invoice_tracking.services.reminders import (
     RefusingSender,
@@ -131,11 +133,179 @@ def config_check() -> None:
             "Config OK: "
             f"{len(schedules.students)} student schedules "
             f"(+ default {schedules.defaults.cadence}), "
-            f"{len(roster)} staff, staff pay period {config.rules.staff_payments.pay_period}, "
+            f"{len(roster)} staff (pay tracked as a running balance), "
             f"dry_run={config.settings.dry_run}."
         )
+        _check_staff(config)
+        _check_cash_families(config)
 
     _stage("config-check", body)
+
+
+def _known_family_ids(config: AppConfig) -> set[str] | None:
+    """TutorBird family IDs of the synced students; None before the first sync."""
+    from invoice_tracking.storage.sqlite_repository import SqliteRepository
+
+    if not config.settings.db_path.is_file():
+        return None
+    engine = make_engine(config.settings.db_path)
+    init_db(engine)
+    return {s.family_id for s in SqliteRepository(engine).list_students() if s.family_id}
+
+
+def _check_cash_families(config: AppConfig) -> None:
+    """Warn about a ``payment_method.yaml`` family ID that isn't a known family
+    (docs/PAYMENTS.md section 7). Never fails."""
+    cash = config.cash_families()
+    typer.echo(f"  {len(cash)} families pay by cash or cheque (payment_method.yaml).")
+    known = _known_family_ids(config) if cash else None
+    for family_id in cash:
+        if known is not None and family_id not in known:
+            typer.secho(
+                f"  warning: payment_method.yaml, {family_id}: not a known TutorBird "
+                "family. Run `invoice-tracking families` to find the ID.",
+                err=True,
+                fg=typer.colors.YELLOW,
+            )
+
+
+@app.command("families")
+def families_command() -> None:
+    """List each family: TutorBird family IDs, parent and students (for
+    payment_method.yaml). Names people: run it on your own Mac only."""
+
+    def body() -> None:
+        from invoice_tracking.domain.households import HouseholdIndex
+        from invoice_tracking.storage.sqlite_repository import SqliteRepository
+
+        config = load_config(_settings())
+        engine = make_engine(config.settings.db_path)
+        init_db(engine)
+        students = list(SqliteRepository(engine).list_students())
+        if not students:
+            typer.echo("No students yet. Run `invoice-tracking sync` first.")
+            return
+        cash = set(config.cash_families())
+        groups = HouseholdIndex.build(students).group(students)
+        rows = []
+        for members in groups.values():
+            ids = sorted({s.family_id for s in members if s.family_id})
+            parent = next((s.parent_contact_name for s in members if s.parent_contact_name), "")
+            names = ", ".join(s.display_name for s in members)
+            mark = "  (cash/cheque)" if cash.intersection(ids) else ""
+            rows.append((parent or "(no parent name)", f"{' '.join(ids)}  {names}{mark}"))
+        for parent, rest in sorted(rows, key=lambda r: r[0].casefold()):
+            typer.echo(f"{parent}: {rest}")
+
+    _stage("families", body)
+
+
+def _check_staff(config: AppConfig) -> None:
+    """Warnings about ``staff.yaml`` for the staff payment checks (docs/PAYMENTS.md
+    section 5.3): no owner name, or a staff member with no wage. Never fails."""
+    roster = config.staff_roster()
+    if not config.owner_names():
+        typer.secho(
+            "  warning: staff.yaml has no owner_names, so lessons taught by the owner "
+            "would be asked about as unknown staff. Add the owner's name as the "
+            "calendar shows it.",
+            err=True,
+            fg=typer.colors.YELLOW,
+        )
+    for member in roster:
+        if member.hourly_wage is None:
+            typer.secho(
+                f"  warning: staff.yaml, {member.staff_id}: no hourly_wage; their pay "
+                "will show 'wage not set'.",
+                err=True,
+                fg=typer.colors.YELLOW,
+            )
+
+
+@app.command("lessons")
+def lessons_command(
+    days: Annotated[int, typer.Option(min=1, help="How many days back to read.")] = 14,
+    show_unknown: Annotated[
+        bool,
+        typer.Option("--show-unknown", help="List the teacher names not found in staff.yaml."),
+    ] = False,
+) -> None:
+    """Read the lessons calendar and show each staff member's lessons and hours.
+
+    Nothing is saved: a check that the calendar is found and the lessons are read
+    (docs/PAYMENTS.md section 5.3). Run it from Terminal: macOS gives calendar access
+    to the app running the command.
+    """
+
+    def body() -> None:
+        from collections import Counter
+        from datetime import UTC, datetime
+
+        from invoice_tracking.connectors.calendar.eventkit import (
+            CalendarNotFoundError,
+            EventKitCalendarSource,
+        )
+        from invoice_tracking.domain.lessons import (
+            LessonStatus,
+            StaffDirectory,
+            place_lesson,
+            read_lesson_title,
+        )
+
+        config = load_config(_settings())
+        roster = config.staff_roster()
+        directory = StaffDirectory(roster, config.owner_names())
+        now = datetime.now(UTC)
+        try:
+            events = list(
+                EventKitCalendarSource().list_events(
+                    now - timedelta(days=days), now, config.settings.calendar_names
+                )
+            )
+        except (PermissionError, CalendarNotFoundError) as exc:
+            typer.secho(f"lessons: {exc}", err=True, fg=typer.colors.RED)
+            raise typer.Exit(code=2) from None
+        lessons = [lesson for e in events if (lesson := place_lesson(e, directory))]
+        count = dict.fromkeys(LessonStatus, 0)
+        for lesson in lessons:
+            count[lesson.status] += 1
+        typer.echo(
+            f"Last {days} days: {len(events)} calendar events, {len(lessons)} lessons "
+            f"({len(events) - len(lessons)} other events skipped)."
+        )
+        for member in roster:
+            taught = [
+                x
+                for x in lessons
+                if x.status is LessonStatus.STAFF and x.staff_id == member.staff_id
+            ]
+            hours = sum(x.minutes for x in taught) / 60
+            typer.echo(f"  {member.name}: {len(taught)} lessons, {hours:.2f} hours")
+        typer.echo(f"  The owner's lessons (not paid here): {count[LessonStatus.OWNER]}")
+        typer.echo(
+            f"  Absent (paid unless TutorBird says notice given): {count[LessonStatus.ABSENT]}"
+        )
+        unknown = count[LessonStatus.STAFF_UNKNOWN]
+        no_staff = count[LessonStatus.NO_STAFF]
+        if unknown or no_staff:
+            typer.echo(
+                f"  To review: {unknown} naming someone not in staff.yaml, {no_staff} "
+                "naming no teacher."
+            )
+        if show_unknown and unknown:
+            # The manager's own terminal only; never logged.
+            names: Counter[str] = Counter()
+            for lesson in lessons:
+                title = read_lesson_title(lesson.event)
+                if lesson.status is LessonStatus.STAFF_UNKNOWN and title and title.staff_name:
+                    names[title.staff_name] += 1
+            typer.echo("  Teacher names not found in staff.yaml (add as a name or an alias):")
+            for name, n in names.most_common():
+                typer.echo(f"    {name!r}: {n} lessons")
+        elif unknown:
+            typer.echo("  Run again with --show-unknown to see which names.")
+
+    _stage("lessons", body)
 
 
 # --------------------------------------------------------------------------- stages
@@ -157,16 +327,19 @@ _SYNC_LABELS = {
     "student_invoices_sent": "student invoices sent",
     "invoice_sent_events": "invoice emails",
     "staff_payments": "staff payments",
+    "family_payments": "family payments",
+    "lessons": "lessons",
+    "attendance": "attendance",
 }
 
 
 def _build_sync_service() -> SyncService:
     """Wire the real connectors from settings (the composition root for ``sync``).
 
-    The calendar is not configured yet (the staff side isn't built), so it is passed
-    as ``None`` and the sync skips it. Raises ``ConfigError`` naming any missing
-    ``.env`` value. The database schema is created if needed (``init_db`` is
-    idempotent).
+    The lessons calendar is read through EventKit when ``INVOICE_TRACKING_CALENDAR_NAMES``
+    is set and the ``calendar`` extra is installed; otherwise the sync skips it. Raises
+    ``ConfigError`` naming any missing ``.env`` value. The database schema is created if
+    needed (``init_db`` is idempotent).
     """
     from invoice_tracking.connectors.email.gmail_reader import GmailReader
     from invoice_tracking.connectors.tutorbird.zapier_tables import (
@@ -195,6 +368,7 @@ def _build_sync_service() -> SyncService:
             table_ids=ZapierTableIds(
                 invoices=settings.zapier_table_invoices or "",
                 students=settings.zapier_table_students or "",
+                attendance=settings.zapier_table_attendance,
             ),
             client_id=settings.zapier_client_id,
             client_secret=settings.zapier_client_secret,
@@ -204,18 +378,34 @@ def _build_sync_service() -> SyncService:
             client_secrets_path=settings.gmail_client_secrets,
             token_path=settings.gmail_token,
         ),
-        calendar=None,  # TODO(task: calendar): EventKitCalendarSource once built
+        calendar=_calendar_source(settings),
         repository=SqliteRepository(engine),
         email_parser=EmailInvoiceParser(
             config.matching.email,
             matcher,
             own_addresses=[settings.manager_email] if settings.manager_email else [],
         ),
-        calendar_parser=None,
         staff_roster=config.staff_roster(),
+        owner_names=config.owner_names(),
+        payment_rules=config.matching.payments,
         calendar_names=settings.calendar_names,
         clock=SystemClock(),
+        # The first sync reads as far back as reconcile looks, plus the days an invoice
+        # may be sent early, so the oldest due dates aren't missing their emails.
+        first_sync_lookback=timedelta(
+            days=config.rules.reconciliation.lookback_days + config.rules.invoices.early_days
+        ),
     )
+
+
+def _calendar_source(settings: Settings) -> CalendarSource | None:
+    """The EventKit calendar reader, or None (sync skips the calendar) when no calendar
+    is named or EventKit isn't installed (not macOS, or no ``calendar`` extra)."""
+    if not settings.calendar_names or importlib.util.find_spec("EventKit") is None:
+        return None
+    from invoice_tracking.connectors.calendar.eventkit import EventKitCalendarSource
+
+    return EventKitCalendarSource()
 
 
 def _print_sync_report(report: SyncReport) -> None:
@@ -233,6 +423,13 @@ def _print_sync_report(report: SyncReport) -> None:
                 if n
             ]
             typer.echo(f"  {label:<22} {', '.join(parts) or 'none'}")
+    if report.payment_emails:
+        counts = report.payment_emails
+        typer.echo(
+            f"  {'e-transfer emails':<22} {counts.get('staff', 0)} staff, "
+            f"{counts.get('family', 0)} family, "
+            f"{counts.get('neither', 0)} other"
+        )
     typer.echo(
         f"  {'review items':<22} {report.review_items_added} added, "
         f"{report.review_items_closed} closed"
@@ -245,13 +442,13 @@ def _print_sync_report(report: SyncReport) -> None:
 
 def _sync() -> None:
     service = _build_sync_service()
-    typer.echo("sync: reading TutorBird (Zapier) and sent Gmail...")
+    typer.echo("sync: reading TutorBird (Zapier), Gmail and the lessons calendar...")
     report = service.run()
     _print_sync_report(report)
     if not report.ok:
         typer.secho(
-            "Sync finished with errors; the last-sync time was not moved, so the next run "
-            "re-reads this period.",
+            "Sync finished with errors; unless only the calendar failed, the last-sync "
+            "time was not moved, so the next run re-reads this period.",
             err=True,
             fg=typer.colors.RED,
         )
@@ -270,7 +467,12 @@ def _build_reconcile_service() -> tuple[ReconciliationService, Repository, Invoi
     repository = SqliteRepository(engine)
     schedules = config.invoice_schedules()
     service = ReconciliationService(
-        repository=repository, rules=config.rules, schedules=schedules, clock=SystemClock()
+        repository=repository,
+        rules=config.rules,
+        schedules=schedules,
+        clock=SystemClock(),
+        staff_roster=config.staff_roster(),
+        cash_families=config.cash_families(),
     )
     return service, repository, schedules
 
@@ -346,7 +548,6 @@ def _build_reminders(
     repository = SqliteRepository(engine)
     report = ReconciliationReport(
         invoice_findings=tuple(repository.list_invoice_findings()),
-        staff_findings=tuple(repository.list_staff_payment_findings()),
         email_checks=tuple(repository.list_invoice_email_checks()),
     )
     renderer = ReminderTemplates.from_records(

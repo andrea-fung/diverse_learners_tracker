@@ -8,6 +8,8 @@ import pytest
 
 from invoice_tracking.domain.enums import Confidence, ReviewDecision, Source
 from invoice_tracking.domain.models import (
+    NOT_A_FAMILY_TARGET,
+    OWNER_TARGET,
     InvoiceSentEvent,
     ParsedMatch,
     ReviewItem,
@@ -21,7 +23,10 @@ from invoice_tracking.ports.repository import (
 from invoice_tracking.services.review import (
     LinkedStudent,
     reject_not_invoice,
+    resolve_family_payer,
+    resolve_lesson_teacher,
     resolve_several_families,
+    resolve_staff_payment,
     resolve_unknown_recipient,
     resolve_which_student,
 )
@@ -536,3 +541,47 @@ def test_nothing_missing_without_months_uses_the_ticked_ones() -> None:
     )
     (event,) = r.list_invoice_sent_events()
     assert (event.invoice_attachments, event.billing_months) == (1, (date(2026, 10, 1),))
+
+
+@pytest.mark.parametrize(
+    ("taught_by", "decision"),
+    [
+        ("c1", ReviewDecision.REASSIGNED),
+        (OWNER_TARGET, ReviewDecision.REASSIGNED),
+        (None, ReviewDecision.REJECTED),
+    ],
+)
+def test_resolve_lesson_teacher(taught_by: str | None, decision: ReviewDecision) -> None:
+    r = InMemoryRepository()
+    match = _match(None, "lesson_staff_unknown", "Alex Example (Lesson with Robin New)")
+    ref = SourceRef(source=Source.CALENDAR, source_id="lesson:evt-1")
+    r.add_review_items([ReviewItem(review_id="l", source=ref, match=match)])
+    resolve_lesson_teacher(r, review_id="l", taught_by=taught_by)
+    item = r.review_items["l"]
+    assert (item.decision, item.decided_target_id) == (decision, taught_by)
+
+
+@pytest.mark.parametrize(
+    ("staff_id", "decision"), [("c1", ReviewDecision.REASSIGNED), (None, ReviewDecision.REJECTED)]
+)
+def test_resolve_staff_payment(staff_id: str | None, decision: ReviewDecision) -> None:
+    r = InMemoryRepository()
+    match = _match(None, "staff_payee_not_found", "Interac e-Transfer: Your $5.00 transfer")
+    ref = SourceRef(source=Source.GMAIL, source_id="staff_payment:b1")
+    r.add_review_items([ReviewItem(review_id="p", source=ref, match=match, issue_key="k")])
+    resolve_staff_payment(r, review_id="p", staff_id=staff_id)
+    item = r.review_items["p"]
+    assert (item.decision, item.decided_target_id) == (decision, staff_id)
+    assert ("k" in r.review_rules) is (decision is ReviewDecision.REASSIGNED)
+
+
+@pytest.mark.parametrize(("household", "target"), [("fam-a", "fam-a"), (None, NOT_A_FAMILY_TARGET)])
+def test_resolve_family_payer_is_remembered_either_way(household: str | None, target: str) -> None:
+    r = InMemoryRepository()
+    match = _match(None, "payer_not_on_file", "Interac e-Transfer: You've received $5.00")
+    ref = SourceRef(source=Source.GMAIL, source_id="family_payment:f1")
+    r.add_review_items([ReviewItem(review_id="p", source=ref, match=match, issue_key="k")])
+    resolve_family_payer(r, review_id="p", household_id=household)
+    item = r.review_items["p"]
+    assert (item.decision, item.decided_target_id) == (ReviewDecision.REASSIGNED, target)
+    assert r.review_rules["k"] == (ReviewDecision.REASSIGNED, target)

@@ -67,3 +67,43 @@ def test_folder_reader_fetches_by_id(tmp_path: Path) -> None:
     _write_eml(tmp_path, "b", date="Thu, 01 Oct 2026 08:00:00 +0000")
     found = EmlFolderReader(tmp_path).get_messages(["<b@example.test>", "<missing@x>"])
     assert [e.message_id for e in found] == ["<b@example.test>"]
+
+
+def _write_payment_eml(folder: Path, name: str, *, date: str) -> Path:
+    msg = EmailMessage()
+    msg["From"] = '"PAT Q EXAMPLE" <notify@payments.example.test>'
+    msg["Reply-To"] = "pat.example@family.example.test"
+    msg["To"] = "manager@example.test"
+    msg["Subject"] = "Interac e-Transfer: PAT Q EXAMPLE sent you $150.00"
+    msg["Date"] = date
+    msg["Message-ID"] = f"<{name}@example.test>"
+    msg["X-PaymentKey"] = f"KEY-{name}"
+    msg["X-MessageType"] = "602"
+    msg.set_content("SECRET-BODY-TEXT")
+    path = folder / f"{name}.eml"
+    path.write_bytes(bytes(msg))
+    return path
+
+
+def test_read_eml_keeps_payment_headers_only_when_asked(tmp_path: Path) -> None:
+    path = _write_payment_eml(tmp_path, "pay", date="Fri, 06 Nov 2026 09:00:00 +0000")
+    plain = read_eml(path)
+    assert plain.sender_name == ""
+    assert plain.payment_key is None
+    assert plain.reply_to == ()
+    email = read_eml(path, payment=True)
+    assert email.sender_name == "PAT Q EXAMPLE"
+    assert email.sender_address == "notify@payments.example.test"
+    assert email.reply_to == ("pat.example@family.example.test",)
+    assert email.payment_key == "KEY-pay"
+    assert email.message_type == "602"
+    assert "SECRET-BODY-TEXT" not in email.model_dump_json()
+
+
+def test_folder_reader_lists_payment_emails_from_since(tmp_path: Path) -> None:
+    _write_payment_eml(tmp_path, "new", date="Fri, 06 Nov 2026 09:00:00 +0000")
+    _write_payment_eml(tmp_path, "old", date="Thu, 01 Oct 2026 09:00:00 +0000")
+    emails = list(
+        EmlFolderReader(tmp_path).list_payment_emails(datetime(2026, 11, 1, tzinfo=UTC), "x")
+    )
+    assert [e.payment_key for e in emails] == ["KEY-new"]

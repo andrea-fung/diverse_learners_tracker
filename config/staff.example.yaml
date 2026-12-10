@@ -1,15 +1,41 @@
 # Staff roster. FICTIONAL EXAMPLE.
 # Copy to config/staff.yaml (gitignored) and fill in real staff.
 # TutorBird has no staff export or Zapier trigger, so this file is the roster.
-# aliases: every way the manager might write this person's name in a calendar note.
+#
+# Lessons come from the TutorBird calendar, titled
+# "Student Name (Lesson with Staff Name)": the staff name decides who taught it
+# (docs/PAYMENTS.md section 5.3).
+#
+# owner_names: the owner's name as the calendar shows it. Their lessons aren't paid
+# through the tracker, so they're skipped.
+#
+# For each staff member:
+#   staff_id      a short ID that never changes (any text, unique per person)
+#   name          first and last name, as in the calendar and on their e-transfer
+#   aliases       other ways their name is written (nicknames, initials); optional
+#   hourly_wage   pay per hour taught, in dollars, e.g. 25.00. Without it, their pay
+#                 periods show "wage not set" instead of an amount
+#   payee_names   other names the bank's e-transfer confirmation may use for them (e.g.
+#                 a legal name); optional. Their name always counts. Aliases don't
+#                 count for payments (too loose for money)
+#
+# Wages stay in this file only (it's never committed or synced).
+
+owner_names: ["Pat Owner"]
 
 staff:
   - staff_id: "staff-001"
     name: "Andrea Fong"
     aliases: ["AF", "Andy"]
+    hourly_wage: 25.00
+
   - staff_id: "staff-002"
     name: "Robert Fong"
     aliases: ["Wob", "Robbie"]
+    hourly_wage: 30.50
+    payee_names: ["Robert J Fong"]
+
   - staff_id: "staff-003"
     name: "Brian Fong"
     aliases: ["BF", "Brain"]
+    # No wage yet: it's optional.

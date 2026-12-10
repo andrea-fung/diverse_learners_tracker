@@ -1,4 +1,4 @@
-"""Invoice schedules and staff pay periods: turning config into expected dates.
+"""Invoice schedules: turning config into expected due dates.
 
 Inputs come from ``config/invoice_schedules.yaml`` and ``config/rules.yaml``
 (loaded by ``invoice_tracking.settings``). Outputs are plain dates that
@@ -13,7 +13,6 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter  # , model_validator  (semi-monthly)
 
-from invoice_tracking.domain.enums import PayPeriodKind
 from invoice_tracking.domain.models import DomainModel
 
 
@@ -150,22 +149,3 @@ def _every(first: date, step: timedelta, end: date) -> list[date]:
         dates.append(first)
         first += step
     return dates
-
-
-class PayPeriod(DomainModel):
-    """One staff pay period, inclusive of both ends."""
-
-    start: date
-    end: date
-
-
-def pay_periods(kind: PayPeriodKind, start: date, end: date) -> list[PayPeriod]:
-    """List the pay periods overlapping ``[start, end]``.
-
-    Inputs: ``kind``: monthly (1st to last day of the month) or semi-monthly
-    (1st-15th, then 16th to last day of the month).
-    Output: ascending, non-overlapping, whole periods (not clipped to the window).
-    """
-    raise NotImplementedError(
-        "TODO(task: reconciliation): generate monthly/semi-monthly pay periods"
-    )

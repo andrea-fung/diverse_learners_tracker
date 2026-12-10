@@ -165,7 +165,6 @@ def _fake_service(
         calendar=None,
         repository=repo if repo is not None else InMemoryRepository(),
         email_parser=EmailInvoiceParser(config.matching.email, matcher),
-        calendar_parser=None,
         staff_roster=config.staff_roster(),
         calendar_names=settings.calendar_names,
         clock=FakeClock(),

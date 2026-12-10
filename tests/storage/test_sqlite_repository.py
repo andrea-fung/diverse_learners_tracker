@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import Engine
@@ -11,29 +11,37 @@ from invoice_tracking.domain.enums import (
     Confidence,
     InvoiceMatchLevel,
     InvoiceStatus,
+    LessonStatus,
     ReminderKind,
     ReminderOutcome,
     ReviewDecision,
-    StaffPaymentStatus,
 )
 from invoice_tracking.domain.models import (
+    NOT_A_FAMILY_TARGET,
+    OWNER_TARGET,
+    Attendance,
+    FamilyPayment,
     Invoice,
     InvoiceEmailCheck,
     InvoiceFinding,
     InvoiceSentEvent,
+    LessonRecord,
     ParsedMatch,
     RawEmail,
     Reminder,
     ReviewItem,
     Staff,
+    StaffBalance,
     StaffPayment,
-    StaffPaymentFinding,
+    StaffWeek,
     Student,
     StudentInvoiceSent,
 )
 from invoice_tracking.ports import Repository, ReviewDecisions
 from invoice_tracking.ports.repository import (
+    review_ref_family_payment,
     review_ref_invoice_email,
+    review_ref_lesson,
     review_ref_staff_payment,
     review_ref_student_invoice,
 )
@@ -225,13 +233,54 @@ def test_reparsed_email_replaces_its_old_summary(sqlite: SqliteRepository) -> No
 
 def test_staff_payment_review_and_replacement(sqlite: SqliteRepository) -> None:
     unsure = StaffPayment(
-        calendar_event_id="evt-1", paid_on=NOV3, match=_match("st-1", Confidence.MEDIUM)
+        email_message_id="msg-1",
+        payment_key="KEY-1",
+        paid_on=NOV3,
+        amount_cents=123456,
+        match=_match("st-1", Confidence.MEDIUM),
     )
-    sqlite.upsert_staff_payments([unsure])
+    assert sqlite.upsert_staff_payments([unsure]).inserted == 1
+    assert sqlite.upsert_staff_payments([unsure]).unchanged == 1
     assert sqlite.list_staff_payments() == []
+    assert sqlite.list_staff_payments(accepted_only=False) == [unsure]
     sqlite.add_review_items([_review(review_ref_staff_payment(unsure), unsure.match)])
     sqlite.decide("r1", ReviewDecision.ACCEPTED)
     assert [p.match.target_id for p in sqlite.list_staff_payments()] == ["st-1"]
+
+
+def _family_payment(
+    message_id: str, target: str | None, candidates: tuple[str, ...] = ()
+) -> FamilyPayment:
+    return FamilyPayment(
+        email_message_id=message_id,
+        payment_key=f"KEY-{message_id}",
+        paid_on=NOV3,
+        amount_cents=15000,
+        payer_name="Jo Payer",
+        candidates=candidates,
+        match=_match(target, Confidence.HIGH if target else Confidence.MEDIUM),
+    )
+
+
+def test_family_payments_round_trip_and_review(sqlite: SqliteRepository) -> None:
+    known = _family_payment("f1", "fam-a")
+    several = _family_payment("f2", None, ("fam-a", "fam-b"))
+    unknown = _family_payment("f3", None)
+    assert sqlite.upsert_family_payments([known, several, unknown]).inserted == 3
+    assert sqlite.upsert_family_payments([known, several, unknown]).unchanged == 3
+    assert sqlite.list_family_payments(accepted_only=False) == [known, several, unknown]
+    assert sqlite.list_family_payments() == [known]
+    assert sqlite.list_family_payments(date(2026, 11, 4)) == []
+    sqlite.add_review_items(
+        [
+            _review(review_ref_family_payment(several), several.match, "r2"),
+            _review(review_ref_family_payment(unknown), unknown.match, "r3"),
+        ]
+    )
+    sqlite.decide("r2", ReviewDecision.REASSIGNED, "fam-b")
+    sqlite.decide("r3", ReviewDecision.REASSIGNED, NOT_A_FAMILY_TARGET)
+    counted = {p.email_message_id: p.match.target_id for p in sqlite.list_family_payments()}
+    assert counted == {"f1": "fam-a", "f2": "fam-b"}  # "not a family" never counts
 
 
 def test_resync_never_duplicates_or_resets_a_review_item(sqlite: SqliteRepository) -> None:
@@ -275,18 +324,18 @@ def test_replace_findings_swaps_everything(sqlite: SqliteRepository) -> None:
         found=1,
         missing=(("s2", date(2026, 10, 1)),),
     )
-    staff = StaffPaymentFinding(
+    staff = StaffBalance(
         staff_id="st-1",
-        period_start=date(2026, 10, 1),
-        period_end=date(2026, 10, 31),
-        due_on=date(2026, 11, 7),
-        status=StaffPaymentStatus.PAID_ON_TIME,
-        paid_on=NOV3,
+        minutes=150,
+        owed_cents=7500,
+        paid_cents=5000,
+        last_paid_on=NOV3,
+        weeks=(StaffWeek(week_start=NOV2, minutes=60, owed_cents=3000, unpaid_cents=2500),),
     )
     sqlite.replace_findings([finding], [staff], [check])
     assert sqlite.list_invoice_findings() == [finding]
     assert sqlite.list_invoice_email_checks() == [check]
-    assert sqlite.list_staff_payment_findings() == [staff]
+    assert sqlite.list_staff_balances() == [staff]
     sqlite.replace_findings([], [])
     assert sqlite.list_invoice_findings() == []
     assert sqlite.list_invoice_email_checks() == []
@@ -574,3 +623,155 @@ def test_last_sent_on_round_trips(sqlite: SqliteRepository) -> None:
     )
     sqlite.replace_findings([finding], [])
     assert sqlite.list_invoice_findings() == [finding]
+
+
+# ---- lessons (docs/PAYMENTS.md section 5.3), on both repositories -----------------
+
+LESSON_DAY = datetime(2026, 11, 3, 21, 0, tzinfo=UTC)
+
+
+def _lesson(event_id: str, hours: int, status: LessonStatus, target: str | None) -> LessonRecord:
+    review = status.needs_review
+    return LessonRecord(
+        event_id=event_id,
+        starts_at=LESSON_DAY + timedelta(hours=hours),
+        minutes=45,
+        status=status,
+        match=ParsedMatch(
+            target_id=None if review else target,
+            score=0.0 if review else 1.0,
+            confidence=Confidence.LOW if review else Confidence.HIGH,
+            source_text="Casey Tutor",
+            rule_id=f"lesson_{status.value}",
+        ),
+    )
+
+
+def test_lessons_round_trip_and_reupsert_is_unchanged(any_repo: Repository) -> None:
+    lessons = [
+        _lesson("e1", 0, LessonStatus.STAFF, "c1"),
+        _lesson("e2", 1, LessonStatus.OWNER, OWNER_TARGET),
+    ]
+    start, end = LESSON_DAY - timedelta(days=1), LESSON_DAY + timedelta(days=1)
+    assert any_repo.replace_lessons(start, end, lessons).inserted == 2
+    assert any_repo.replace_lessons(start, end, lessons).unchanged == 2
+    assert list(any_repo.list_lessons()) == lessons
+    assert [x.event_id for x in any_repo.list_lessons(LESSON_DAY + timedelta(minutes=30))] == ["e2"]
+
+
+def test_lessons_missing_from_the_window_are_removed(any_repo: Repository) -> None:
+    start, end = LESSON_DAY - timedelta(days=1), LESSON_DAY + timedelta(days=1)
+    older = _lesson("old", -48, LessonStatus.STAFF, "c1")  # before the window: kept
+    any_repo.replace_lessons(start - timedelta(days=5), end, [older])
+    any_repo.replace_lessons(start, end, [_lesson("e1", 0, LessonStatus.STAFF, "c1")])
+    any_repo.replace_lessons(start, end, [])
+    assert [x.event_id for x in any_repo.list_lessons()] == ["old"]
+
+
+def test_lesson_under_review_counts_only_once_answered(any_repo: Repository) -> None:
+    lesson = _lesson("e9", 0, LessonStatus.STAFF_UNKNOWN, None)
+    any_repo.replace_lessons(LESSON_DAY, LESSON_DAY + timedelta(days=1), [lesson])
+    ref = review_ref_lesson(lesson)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    any_repo.add_review_items([ReviewItem(review_id=review_id, source=ref, match=lesson.match)])
+    assert list(any_repo.list_lessons()) == []  # pending
+    assert len(any_repo.list_lessons(accepted_only=False)) == 1
+    assert isinstance(any_repo, ReviewDecisions)
+    any_repo.decide(review_id, ReviewDecision.REASSIGNED, "c1")
+    (answered,) = any_repo.list_lessons()
+    assert answered.status is LessonStatus.STAFF
+    assert answered.match.target_id == "c1"
+    assert answered.counts_toward_pay
+
+
+def test_payments_synced_at_is_stored_apart_from_last_sync(sqlite: SqliteRepository) -> None:
+    assert sqlite.get_payments_synced_at() is None
+    when = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    sqlite.set_last_sync_at(when)
+    assert sqlite.get_payments_synced_at() is None
+    sqlite.set_payments_synced_at(when)
+    assert sqlite.get_payments_synced_at() == when
+    with pytest.raises(ValueError, match="timezone"):
+        sqlite.set_payments_synced_at(datetime(2026, 12, 9))
+
+
+def test_attendance_is_replaced_whole_and_lessons_keep_students(sqlite: SqliteRepository) -> None:
+    a = Attendance(
+        event_id="evt_1",
+        student_id="TB-S-0001",
+        event_on=NOV3,
+        event_at=datetime(2026, 11, 3, 18, 0, tzinfo=UTC),
+        attendance="Absent, notice given",
+    )
+    b = a.model_copy(update={"event_id": "evt_2", "event_at": None, "attendance": "Present"})
+    assert sqlite.replace_attendance([a, b]).inserted == 2
+    assert sqlite.list_attendance() == [a, b]
+    sqlite.replace_attendance([b])  # a was removed from the Table
+    assert sqlite.list_attendance() == [b]
+    lesson = LessonRecord(
+        event_id="cal-1",
+        starts_at=datetime(2026, 11, 3, 18, 0, tzinfo=UTC),
+        minutes=60,
+        status=LessonStatus.ABSENT,
+        students=("Alex Example",),
+        match=_match("st-1"),
+    )
+    sqlite.replace_lessons(
+        datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC), [lesson]
+    )
+    assert sqlite.list_lessons() == [lesson]
+
+
+def test_family_findings_and_invoice_period_start_round_trip(sqlite: SqliteRepository) -> None:
+    from invoice_tracking.domain.enums import FamilyPaymentStatus
+    from invoice_tracking.domain.models import FamilyPaymentFinding
+
+    invoice = INVOICES[0].model_copy(update={"period_start": date(2026, 10, 1)})
+    sqlite.upsert_invoices([invoice])
+    assert sqlite.list_invoices()[0].period_start == date(2026, 10, 1)
+    finding = FamilyPaymentFinding(
+        family_id="fam-a",
+        billing_month=date(2026, 10, 1),
+        invoices=2,
+        invoiced_cents=30000,
+        paid_cents=20000,
+        credit_cents=0,
+        status=FamilyPaymentStatus.PARTLY_PAID,
+        paid_dates=(NOV2, NOV3),
+    )
+    sqlite.replace_findings([], [], [], [finding])
+    assert sqlite.list_family_payment_findings() == [finding]
+    sqlite.replace_findings([], [])  # a new reconcile replaces them
+    assert sqlite.list_family_payment_findings() == []
+
+
+def test_cash_payments_mark_replace_and_undo(sqlite: SqliteRepository) -> None:
+    from invoice_tracking.domain.enums import ReviewDecision
+    from invoice_tracking.domain.models import CashPayment, ReviewItem
+    from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
+
+    oct1 = date(2026, 10, 1)
+    ref = review_ref_cash_payment("fam-a", oct1)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    sqlite.add_review_items(
+        [
+            ReviewItem(
+                review_id=review_id,
+                source=ref,
+                match=_match("fam-a", Confidence.LOW).model_copy(update={"rule_id": CASH_PAYMENT}),
+            )
+        ]
+    )
+    paid = CashPayment(household_id="fam-a", billing_month=oct1, marked_on=date(2026, 11, 2))
+    sqlite.mark_cash_payment(paid)
+    fixed = paid.model_copy(update={"marked_on": date(2026, 11, 3)})
+    sqlite.mark_cash_payment(fixed)  # a second mark replaces the first
+    sqlite.decide(review_id, ReviewDecision.ACCEPTED, "fam-a", remember=False)
+    assert sqlite.list_cash_payments() == [fixed]
+
+    sqlite.unmark_cash_payment("fam-a", oct1)
+    assert sqlite.list_cash_payments() == []
+    (item,) = sqlite.list_review_items(None)
+    assert item.decision is ReviewDecision.SUPERSEDED
+    sqlite.add_review_items([item.model_copy(update={"decision": ReviewDecision.PENDING})])
+    assert [i.review_id for i in sqlite.list_review_items()] == [review_id]  # reopened

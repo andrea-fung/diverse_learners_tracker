@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     invoice_number  TEXT,
     issued_on       TEXT NOT NULL,
     due_on          TEXT,
+    period_start    TEXT,                     -- v13: "Start date", the month billed
     amount_cents    INTEGER NOT NULL CHECK (amount_cents >= 0),
     currency        TEXT NOT NULL,
     void            INTEGER NOT NULL DEFAULT 0,
@@ -116,10 +117,13 @@ CREATE TABLE IF NOT EXISTS sent_emails (
     updated_at        TEXT NOT NULL
 );
 
+-- Bank confirmations of staff pay (v10, docs/PAYMENTS.md section 5): one per email.
+-- source_text is the email subject (it names the staff member and the amount).
 CREATE TABLE IF NOT EXISTS staff_payments (
-    event_key          TEXT PRIMARY KEY,
-    calendar_event_id  TEXT NOT NULL,
+    email_message_id   TEXT PRIMARY KEY,
+    payment_key        TEXT,
     paid_on            TEXT NOT NULL,
+    amount_cents       INTEGER NOT NULL,
     target_staff_id    TEXT,
     score              REAL NOT NULL,
     confidence         TEXT NOT NULL,
@@ -129,6 +133,61 @@ CREATE TABLE IF NOT EXISTS staff_payments (
     updated_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_staff_payments_staff ON staff_payments (target_staff_id, paid_on);
+
+-- E-transfers from families (v11, docs/PAYMENTS.md section 6): one per email.
+-- payer_name is the From display name; source_text is the email subject.
+-- candidates_json: the households the payer's name matched, when several did.
+CREATE TABLE IF NOT EXISTS family_payments (
+    email_message_id   TEXT PRIMARY KEY,
+    payment_key        TEXT,
+    paid_on            TEXT NOT NULL,
+    amount_cents       INTEGER NOT NULL,
+    payer_name         TEXT NOT NULL,
+    candidates_json    TEXT NOT NULL DEFAULT '[]',
+    target_family_id   TEXT,
+    score              REAL NOT NULL,
+    confidence         TEXT NOT NULL,
+    source_text        TEXT NOT NULL,
+    rule_id            TEXT NOT NULL,
+    content_hash       TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_family_payments_family ON family_payments (target_family_id, paid_on);
+
+-- Lessons from the TutorBird calendar (v9, docs/PAYMENTS.md section 5.3): who taught
+-- each and for how long. source_text is the teacher's name from the title, or the whole
+-- title for a lesson under review. starts_at is UTC ISO 8601.
+CREATE TABLE IF NOT EXISTS lessons (
+    event_id           TEXT PRIMARY KEY,
+    starts_at          TEXT NOT NULL,
+    minutes            INTEGER NOT NULL,
+    status             TEXT NOT NULL,
+    is_group           INTEGER NOT NULL,
+    target_staff_id    TEXT,
+    score              REAL NOT NULL,
+    confidence         TEXT NOT NULL,
+    source_text        TEXT NOT NULL,
+    rule_id            TEXT NOT NULL,
+    students_json      TEXT NOT NULL DEFAULT '[]',  -- v12: who was taught (names)
+    content_hash       TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_lessons_start ON lessons (starts_at);
+
+-- TutorBird attendance (v12, Zapier Table Tutorbird_attendance): one row per student and
+-- lesson. Replaced as a whole on every sync. event_at is ISO 8601 when the value had a
+-- time and timezone.
+CREATE TABLE IF NOT EXISTS attendance (
+    attendance_key     TEXT PRIMARY KEY,
+    event_id           TEXT,
+    student_id         TEXT NOT NULL,
+    family_id          TEXT,
+    event_on           TEXT NOT NULL,
+    event_at           TEXT,
+    attendance         TEXT NOT NULL,
+    content_hash       TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS review_items (
     review_id          TEXT PRIMARY KEY,
@@ -155,6 +214,24 @@ CREATE TABLE IF NOT EXISTS address_notes (
     address       TEXT NOT NULL,
     created_at    TEXT NOT NULL,
     PRIMARY KEY (household_id, address)
+);
+
+-- Parent names the manager typed in review for a family TutorBird has none for (v14).
+-- Applied when reading students (only where TutorBird gives no parent name), so a
+-- re-sync can't overwrite it; TutorBird's name wins once it has one.
+CREATE TABLE IF NOT EXISTS parent_names (
+    household_id  TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+-- A cash/cheque family's month marked Paid in the Review queue (v17, docs/PAYMENTS.md
+-- section 8): paid in full, no amount. Deleted by "Undo" in the "Paid by hand" list.
+CREATE TABLE IF NOT EXISTS cash_payments (
+    household_id   TEXT NOT NULL,
+    billing_month  TEXT NOT NULL,
+    marked_on      TEXT NOT NULL,
+    PRIMARY KEY (household_id, billing_month)
 );
 
 -- Months the manager ticked for an email whose invoices named no month (v5). Applied
@@ -216,15 +293,29 @@ CREATE TABLE IF NOT EXISTS invoice_email_checks (
     computed_at       TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS staff_payment_findings (
-    staff_id      TEXT NOT NULL,
-    period_start  TEXT NOT NULL,
-    period_end    TEXT NOT NULL,
-    due_on        TEXT NOT NULL,
-    status        TEXT NOT NULL,
-    paid_on       TEXT,
-    computed_at   TEXT NOT NULL,
-    PRIMARY KEY (staff_id, period_start)
+CREATE TABLE IF NOT EXISTS staff_balances (
+    -- v15: each staff member's running balance (replaced pay periods, 10 Dec 2026)
+    staff_id            TEXT PRIMARY KEY,
+    minutes             INTEGER NOT NULL DEFAULT 0,
+    owed_cents          INTEGER,                    -- NULL: no hourly wage
+    paid_cents          INTEGER NOT NULL DEFAULT 0,
+    last_paid_on        TEXT,
+    weeks_json          TEXT NOT NULL DEFAULT '[]', -- v16: [[monday, minutes, owed, unpaid]]
+    computed_at         TEXT NOT NULL
+);
+
+-- One row per household and billing month (v13, docs/PAYMENTS.md section 6.3).
+CREATE TABLE IF NOT EXISTS family_payment_findings (
+    family_id        TEXT NOT NULL,
+    billing_month    TEXT NOT NULL,
+    invoices         INTEGER NOT NULL,
+    invoiced_cents   INTEGER NOT NULL,
+    paid_cents       INTEGER NOT NULL,
+    credit_cents     INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL,
+    paid_dates_json  TEXT NOT NULL DEFAULT '[]',
+    computed_at      TEXT NOT NULL,
+    PRIMARY KEY (family_id, billing_month)
 );
 
 -- ---------------------------------------------------------------- reminders (append-only log)

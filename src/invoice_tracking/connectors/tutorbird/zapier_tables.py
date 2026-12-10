@@ -70,7 +70,7 @@ from pydantic import SecretStr
 
 from invoice_tracking.domain.enums import Source
 from invoice_tracking.domain.households import normalize_email
-from invoice_tracking.domain.models import Invoice, SourceRef, Student
+from invoice_tracking.domain.models import Attendance, Invoice, SourceRef, Student
 from invoice_tracking.logging_config import get_logger
 
 log = get_logger(__name__)
@@ -117,6 +117,7 @@ ZAPIER_INVOICE_FIELDS: dict[str, str] = {
     "invoice_number": "Invoice number",
     "issued_on": "Create date",
     "due_on": "Due date",
+    "period_start": "Start date",  # first day of the month billed
     "amount_cents": "New charges",  # this period's charges, not "Amount due" (a balance)
     "void": "Void",
 }
@@ -137,6 +138,16 @@ ZAPIER_STUDENT_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+#: ``Attendance`` field -> attendance Table field (Tutorbird_attendance, 9 Dec 2026).
+ZAPIER_ATTENDANCE_FIELDS: dict[str, str] = {
+    "event_id": "event_id",
+    "student_id": "student_id",
+    "family_id": "family_id",
+    "event_date": "event_date",
+    "attendance": "attendance",
+}
+
+
 class BridgeRunner(Protocol):
     """Runs the Node bridge and returns its stdout. Injected so tests never spawn Node."""
 
@@ -149,6 +160,7 @@ class ZapierTableIds:
 
     invoices: str
     students: str
+    attendance: str | None = None  # optional: absent lessons are then all billable
 
 
 class ZapierTablesSource:
@@ -239,6 +251,45 @@ class ZapierTablesSource:
         )
         return list(students.values())
 
+    def fetch_attendance(self) -> Iterable[Attendance]:
+        """Every row of the attendance Table, one per student and lesson: a later
+        record for the same lesson and student replaces an earlier one (the Zap may add
+        a record each time attendance is changed). Records missing the student ID or
+        the event date are skipped and counted. Empty when no attendance Table is set.
+        """
+        if not self._table_ids.attendance:
+            return []
+        fields = ZAPIER_ATTENDANCE_FIELDS
+        rows: dict[str, Attendance] = {}
+        skipped = 0
+        for record in self._read_table(self._table_ids.attendance):
+            data = _clean(record.get("data") or {})
+            student_id = data.get(fields["student_id"])
+            when = data.get(fields["event_date"])
+            if not student_id or not when:
+                skipped += 1
+                continue
+            try:
+                event_on = datetime.fromisoformat(when[:10]).date()
+                event_at = (
+                    datetime.fromisoformat(when.replace("Z", "+00:00")) if len(when) > 10 else None
+                )
+            except ValueError:
+                raise TutorBirdSourceError(
+                    f"unreadable date in field 'event_date' of Zapier record {record.get('id')}"
+                ) from None
+            row = Attendance(
+                event_id=data.get(fields["event_id"]),
+                student_id=student_id,
+                family_id=data.get(fields["family_id"]),
+                event_on=event_on,
+                event_at=event_at if event_at and event_at.tzinfo else None,
+                attendance=data.get(fields["attendance"], ""),
+            )
+            rows[row.key] = row
+        log.info("zapier.attendance_read", records=len(rows), skipped=skipped)
+        return list(rows.values())
+
     def fetch_invoices(self, since: date | None = None) -> Iterable[Invoice]:
         """Non-void invoices issued on or after ``since`` (all if None), oldest first.
 
@@ -279,6 +330,7 @@ class ZapierTablesSource:
                     invoice_number=data.get(fields["invoice_number"]),
                     issued_on=issued_on,
                     due_on=_calendar_date(data, (fields["due_on"],), record),
+                    period_start=_calendar_date(data, (fields["period_start"],), record),
                     amount_cents=_cents(data, fields["amount_cents"], record),
                     currency=self._currency,
                     source=SourceRef(source=Source.TUTORBIRD_ZAPIER_TABLES, source_id=invoice_id),

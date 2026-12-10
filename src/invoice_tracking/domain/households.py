@@ -25,7 +25,7 @@ almost identical, for the manager to review and fix in TutorBird.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
 
@@ -170,3 +170,50 @@ def near_duplicate_emails(
         if DamerauLevenshtein.distance(local_a, local_b, score_cutoff=max_edits) <= max_edits:
             pairs.append((a, b))
     return pairs
+
+
+def has_parent_name(student: Student) -> bool:
+    """True if TutorBird gives a parent's name: the "Parent" field or Parent Contact 1."""
+    return any((name or "").strip() for name in (student.family_name, student.parent_contact_name))
+
+
+def apply_parent_names(students: Sequence[Student], names: Mapping[str, str]) -> list[Student]:
+    """``students`` with the parent names the manager typed in review (``{household
+    ID: name}``) filled in as Parent Contact 1, for every member of a household that
+    TutorBird gives no parent name for. A household TutorBird names keeps its own."""
+    if not names:
+        return list(students)
+    index = HouseholdIndex.build(students)
+    named = {index.by_student[s.student_id] for s in students if has_parent_name(s)}
+    filled: list[Student] = []
+    for s in students:
+        household = index.by_student[s.student_id]
+        name = (names.get(household) or "").strip()
+        if name and household not in named:
+            s = s.model_copy(update={"parent_contact_name": name})
+        filled.append(s)
+    return filled
+
+
+def parent_names_replaced(students: Sequence[Student], names: Mapping[str, str]) -> set[str]:
+    """Households in ``names`` (typed in review) that TutorBird now gives a parent name
+    for: TutorBird's name replaces the typed one, which can be deleted. ``students``
+    must be as TutorBird gives them (no typed names applied)."""
+    if not names or not students:
+        return set()
+    index = HouseholdIndex.build(students)
+    named = {index.by_student[s.student_id] for s in students if has_parent_name(s)}
+    return set(names) & named
+
+
+def households_missing_parent_name(students: Sequence[Student]) -> dict[str, tuple[Student, ...]]:
+    """``{household ID: its active students}`` for households with an active student and
+    no parent name on any member. The dashboard and reminders then fall back to the
+    students' names, and e-transfers from the parent can't be matched by name."""
+    if not students:
+        return {}
+    return {
+        household: tuple(s for s in members if s.active)
+        for household, members in HouseholdIndex.build(students).group(students).items()
+        if any(s.active for s in members) and not any(has_parent_name(s) for s in members)
+    }

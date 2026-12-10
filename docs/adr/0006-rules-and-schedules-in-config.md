@@ -16,8 +16,9 @@ billing cadences, a new pay period. The manager should change it without editing
   `every_n_weeks` (n, anchor). A `defaults` entry covers unlisted students.
 - `config/rules.yaml`: `invoices.reminder_delay_days` (code default 1; set to 7 in Dec 2026,
   a one-week grace period), `invoices.early_days` (default 2: an email this many days
-  before a due date still counts for it), optional `re_remind_after_days`, `staff_payments.pay_period`
-  (`monthly`, or `semi-monthly`: 1st–15th and 16th–month end) and `due_days_after_period_end` (default 7).
+  before a due date still counts for it), optional `re_remind_after_days`, and
+  `staff_payments.amount_tolerance` (staff pay periods were removed 10 Dec 2026: pay is a running
+  balance, docs/PAYMENTS.md section 5.2).
 - `config/staff.yaml` (personal, gitignored): the staff roster and the name aliases used in notes.
 - All of it is validated by pydantic models in `settings.py` / `domain/schedules.py` at
   startup, and `invoice-tracking config-check` reports problems.

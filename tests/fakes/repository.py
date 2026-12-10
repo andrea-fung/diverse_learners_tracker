@@ -7,26 +7,38 @@ from datetime import date, datetime
 from typing import TypeVar
 
 from invoice_tracking.domain.enums import ReminderOutcome, ReviewDecision
+from invoice_tracking.domain.households import apply_parent_names, parent_names_replaced
 from invoice_tracking.domain.models import (
+    Attendance,
+    CashPayment,
+    FamilyPayment,
+    FamilyPaymentFinding,
     Invoice,
     InvoiceEmailCheck,
     InvoiceFinding,
     InvoiceSentEvent,
+    LessonRecord,
     RawEmail,
     Reminder,
     ReviewItem,
     SourceRef,
     Staff,
+    StaffBalance,
     StaffPayment,
-    StaffPaymentFinding,
     Student,
     StudentInvoiceSent,
 )
 from invoice_tracking.ports.repository import (
     UpsertResult,
     apply_review_decision,
+    counts_as_family_payment,
+    family_payment_key,
     invoice_email_key,
+    lesson_after_review,
+    review_ref_cash_payment,
+    review_ref_family_payment,
     review_ref_invoice_email,
+    review_ref_lesson,
     review_ref_staff_payment,
     review_ref_student_invoice,
     split_targets,
@@ -36,7 +48,7 @@ from invoice_tracking.ports.repository import (
 from invoice_tracking.storage.sqlite_repository import _with_corrected_months
 
 T = TypeVar("T")
-E = TypeVar("E", StudentInvoiceSent, InvoiceSentEvent, StaffPayment)
+E = TypeVar("E", StudentInvoiceSent, InvoiceSentEvent, StaffPayment, FamilyPayment)
 
 
 def _drop_stale(
@@ -73,18 +85,25 @@ class InMemoryRepository:
         self.student_sent: dict[str, StudentInvoiceSent] = {}
         self.sent_events: dict[str, InvoiceSentEvent] = {}
         self.staff_payments: dict[str, StaffPayment] = {}
+        self.family_payments: dict[str, FamilyPayment] = {}
+        self.lessons: dict[str, LessonRecord] = {}
+        self.attendance: dict[str, Attendance] = {}
         self.review_items: dict[str, ReviewItem] = {}
         self.sent_emails: dict[str, RawEmail] = {}
         self.address_notes: list[tuple[str, str]] = []
+        self.parent_names: dict[str, str] = {}
         self.month_corrections: dict[str, tuple[date, ...]] = {}
         self.invoice_counts: dict[str, int] = {}
         self.resolved_email_checks: set[str] = set()
+        self.cash_payments: dict[tuple[str, date], CashPayment] = {}
         self.review_rules: dict[str, tuple[ReviewDecision, str | None]] = {}
         self.invoice_findings: list[InvoiceFinding] = []
         self.email_checks: list[InvoiceEmailCheck] = []
-        self.staff_findings: list[StaffPaymentFinding] = []
+        self.staff_balances: list[StaffBalance] = []
+        self.family_findings: list[FamilyPaymentFinding] = []
         self.reminder_log: list[Reminder] = []
         self.last_sync_at: datetime | None = None
+        self.payments_synced_at: datetime | None = None
 
     # ---- ingestion -----------------------------------------------------------
     def upsert_students(self, students: Iterable[Student]) -> UpsertResult:
@@ -106,10 +125,32 @@ class InMemoryRepository:
         return result
 
     def upsert_staff_payments(self, payments: Iterable[StaffPayment]) -> UpsertResult:
-        payments = list(payments)
-        result = _upsert(self.staff_payments, payments, staff_payment_key)
-        _drop_stale(self.staff_payments, payments, staff_payment_key, lambda p: p.calendar_event_id)
+        return _upsert(self.staff_payments, payments, staff_payment_key)
+
+    def upsert_family_payments(self, payments: Iterable[FamilyPayment]) -> UpsertResult:
+        return _upsert(self.family_payments, payments, family_payment_key)
+
+    def replace_lessons(
+        self, start: datetime, end: datetime, lessons: Iterable[LessonRecord]
+    ) -> UpsertResult:
+        lessons = list(lessons)
+        result = _upsert(self.lessons, lessons, lambda x: x.event_id)
+        keep = {x.event_id for x in lessons}
+        for key in [k for k, v in self.lessons.items() if start <= v.starts_at < end]:
+            if key not in keep:
+                del self.lessons[key]
         return result
+
+    def replace_attendance(self, records: Iterable[Attendance]) -> UpsertResult:
+        records = list(records)
+        result = _upsert(self.attendance, records, lambda a: a.key)
+        keep = {a.key for a in records}
+        for key in [k for k in self.attendance if k not in keep]:
+            del self.attendance[key]
+        return result
+
+    def list_attendance(self) -> Sequence[Attendance]:
+        return sorted(self.attendance.values(), key=lambda a: (a.event_on, a.key))
 
     def add_review_items(self, items: Iterable[ReviewItem]) -> UpsertResult:
         result = UpsertResult()
@@ -176,7 +217,22 @@ class InMemoryRepository:
 
     # ---- reads ---------------------------------------------------------------
     def list_students(self) -> Sequence[Student]:
-        return list(self.students.values())
+        return apply_parent_names(list(self.students.values()), self.parent_names)
+
+    def set_parent_name(self, household_id: str, name: str) -> None:
+        name = " ".join(name.split())
+        if not name:
+            raise ValueError("Type the parent's name.")
+        self.parent_names[household_id] = name
+
+    def drop_replaced_parent_names(self) -> int:
+        replaced = parent_names_replaced(list(self.students.values()), self.parent_names)
+        for household in replaced:
+            del self.parent_names[household]
+        return len(replaced)
+
+    def list_parent_names(self) -> dict[str, str]:
+        return dict(self.parent_names)
 
     def list_staff(self) -> Sequence[Staff]:
         return list(self.staff.values())
@@ -206,6 +262,41 @@ class InMemoryRepository:
         items = [p for p in self.staff_payments.values() if since is None or p.paid_on >= since]
         return self._accepted(items, review_ref_staff_payment) if accepted_only else items
 
+    def list_family_payments(
+        self, since: date | None = None, *, accepted_only: bool = True
+    ) -> Sequence[FamilyPayment]:
+        items = sorted(
+            (p for p in self.family_payments.values() if since is None or p.paid_on >= since),
+            key=lambda p: (p.paid_on, p.email_message_id),
+        )
+        if not accepted_only:
+            return items
+        accepted = self._accepted(items, review_ref_family_payment)
+        return [p for p in accepted if counts_as_family_payment(p)]
+
+    def list_lessons(
+        self, since: datetime | None = None, *, accepted_only: bool = True
+    ) -> Sequence[LessonRecord]:
+        lessons = sorted(
+            (x for x in self.lessons.values() if since is None or x.starts_at >= since),
+            key=lambda x: (x.starts_at, x.event_id),
+        )
+        if not accepted_only:
+            return lessons
+        decisions = {
+            r.source: (r.decision, r.decided_target_id) for r in self.review_items.values()
+        }
+        kept = []
+        for lesson in lessons:
+            if not lesson.needs_review:
+                kept.append(lesson)
+                continue
+            decision, target = decisions.get(review_ref_lesson(lesson), (None, None))
+            match = apply_review_decision(lesson.match, decision, target)
+            if match is not None:
+                kept.append(lesson_after_review(lesson, match))
+        return kept
+
     def _accepted(self, items: list[E], ref: Callable[[E], SourceRef]) -> list[E]:
         """Same rule as SQLite: confident items, plus those accepted/reassigned in review."""
         decisions = {
@@ -228,12 +319,14 @@ class InMemoryRepository:
     def replace_findings(
         self,
         invoice_findings: Iterable[InvoiceFinding],
-        staff_findings: Iterable[StaffPaymentFinding],
+        staff_balances: Iterable[StaffBalance],
         email_checks: Iterable[InvoiceEmailCheck] = (),
+        family_findings: Iterable[FamilyPaymentFinding] = (),
     ) -> None:
         self.invoice_findings = list(invoice_findings)
-        self.staff_findings = list(staff_findings)
+        self.staff_balances = list(staff_balances)
         self.email_checks = list(email_checks)
+        self.family_findings = list(family_findings)
 
     def list_invoice_findings(self) -> Sequence[InvoiceFinding]:
         return list(self.invoice_findings)
@@ -241,8 +334,11 @@ class InMemoryRepository:
     def list_invoice_email_checks(self) -> Sequence[InvoiceEmailCheck]:
         return list(self.email_checks)
 
-    def list_staff_payment_findings(self) -> Sequence[StaffPaymentFinding]:
-        return list(self.staff_findings)
+    def list_staff_balances(self) -> Sequence[StaffBalance]:
+        return sorted(self.staff_balances, key=lambda b: b.staff_id)
+
+    def list_family_payment_findings(self) -> Sequence[FamilyPaymentFinding]:
+        return sorted(self.family_findings, key=lambda f: (f.family_id, f.billing_month))
 
     # ---- reminders -----------------------------------------------------------
     def last_sent_reminder(self, dedupe_key: str) -> Reminder | None:
@@ -312,6 +408,22 @@ class InMemoryRepository:
     def resolve_email_check(self, email_message_id: str) -> None:
         self.resolved_email_checks.add(email_message_id)
 
+    def mark_cash_payment(self, payment: CashPayment) -> None:
+        self.cash_payments[(payment.household_id, payment.billing_month)] = payment
+
+    def unmark_cash_payment(self, household_id: str, billing_month: date) -> None:
+        self.cash_payments.pop((household_id, billing_month), None)
+        ref = review_ref_cash_payment(household_id, billing_month)
+        review_id = f"{ref.source.value}:{ref.source_id}"
+        item = self.review_items.get(review_id)
+        if item is not None:
+            self.review_items[review_id] = item.model_copy(
+                update={"decision": ReviewDecision.SUPERSEDED}
+            )
+
+    def list_cash_payments(self) -> Sequence[CashPayment]:
+        return [self.cash_payments[k] for k in sorted(self.cash_payments)]
+
     def list_resolved_email_checks(self) -> set[str]:
         return set(self.resolved_email_checks)
 
@@ -324,3 +436,9 @@ class InMemoryRepository:
 
     def set_last_sync_at(self, when: datetime) -> None:
         self.last_sync_at = when
+
+    def get_payments_synced_at(self) -> datetime | None:
+        return self.payments_synced_at
+
+    def set_payments_synced_at(self, when: datetime) -> None:
+        self.payments_synced_at = when
