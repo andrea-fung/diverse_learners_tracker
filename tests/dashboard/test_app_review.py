@@ -738,3 +738,72 @@ def test_parent_name_card_needs_a_name(repo: SqliteRepository) -> None:
     assert any("Type the parent's name" in e.value for e in at.error)
     assert _decisions(repo)[review_id][0] is ReviewDecision.PENDING
     assert repo.list_parent_names() == {}
+
+
+def test_months_taken_from_the_email_card(repo: SqliteRepository) -> None:
+    """Rule 3b: the months the tracker used are pre-ticked; untick or tick, Confirm."""
+    from invoice_tracking.ports.repository import review_ref_invoice_months
+
+    to_pat = ParsedMatch(
+        target_id="fam-a",
+        score=1.0,
+        confidence=Confidence.HIGH,
+        source_text="pat@example.test",
+        rule_id="recipient_email",
+    )
+    event = InvoiceSentEvent(
+        email_message_id="m8",
+        sent_on=date(2026, 11, 8),
+        invoice_attachments=2,
+        unnamed_invoice_count=2,
+        billing_months=(date(2026, 9, 1), date(2026, 10, 1)),
+        match=to_pat,
+    )
+    repo.upsert_invoice_sent_events([event])
+    repo.add_review_items(
+        [
+            ReviewItem(
+                review_id="emailmonths",
+                source=review_ref_invoice_months(event),
+                match=to_pat.model_copy(
+                    update={"confidence": Confidence.MEDIUM, "rule_id": "months_from_email"}
+                ),
+            )
+        ]
+    )
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert "Months taken from the email" in " ".join(m.value for m in at.markdown)
+    boxes = {b.label: b for b in at.checkbox if b.key and b.key.startswith("flow-emailmonths-")}
+    assert [label for label, b in boxes.items() if b.value] == ["September 2026", "October 2026"]
+    boxes["September 2026"].uncheck().run()
+    at.button(key="flow-emailmonths-confirm").click().run()
+    assert not at.exception
+    (stored,) = [e for e in repo.list_invoice_sent_events() if e.email_message_id == "m8"]
+    assert stored.billing_months == (date(2026, 10, 1),)
+    assert _decisions(repo)["emailmonths"] == (ReviewDecision.ACCEPTED, None)
+
+
+def test_email_typo_card_not_a_typo(repo: SqliteRepository) -> None:
+    from invoice_tracking.ports.repository import review_ref_email_typo
+
+    a, b = "pat@example.test", "pta@example.test"
+    ref = review_ref_email_typo(a, b)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    match = ParsedMatch(
+        target_id=None,
+        score=0.0,
+        confidence=Confidence.LOW,
+        source_text=f"{a}, {b}",
+        rule_id="email_typo",
+    )
+    repo.add_review_items([ReviewItem(review_id=review_id, source=ref, match=match)])
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "Family email may be mistyped" in card
+    assert "pta@example.test" in card
+    assert "Pat Example" in card  # the family using the first address
+    at.button(key=f"flow-{review_id}-dismiss").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)

@@ -38,8 +38,10 @@
    A Zapier invoice's family ID maps to its household through `HouseholdIndex.by_family`.
 5. `near_duplicate_emails` finds addresses on the same domain whose local parts differ by
    at most 2 letter edits (a swap counts as one), ignoring short local parts. Each pair
-   becomes a review item at sync. Addresses are **never merged automatically**: the
-   manager fixes the address in TutorBird and the Zapier Table.
+   becomes a review item at sync ("Family email may be mistyped", built 10 Dec 2026;
+   its ID is a hash of the pair, never the addresses). Addresses are **never merged
+   automatically**: the manager fixes the address in TutorBird and the Zapier Table,
+   and the card closes on the next sync, or answers "Not a typo".
 
 ## Consequences
 

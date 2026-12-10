@@ -11,22 +11,25 @@ Order of a sync run:
    name, or no active student, is closed as SUPERSEDED. "No parent to add" (rejected)
    is never asked again for that family.
 
-   TODO(task: tutorbird): after students, run ``near_duplicate_emails`` over every
-   ``family_email`` and add a review item per pair ("these two family emails look like
-   the same address mistyped; siblings with them are treated as separate families").
-   A typo silently splits a household (docs/adr/0015). Needs a review kind that isn't
-   a ``ParsedMatch``, and the item must name the students or households, never log the
-   addresses. The manager fixes the address in TutorBird (and the Zapier Table); the
-   item clears on the next sync once the pair no longer appears.
+2c. family emails that look mistyped (built 10 Dec 2026, docs/adr/0015):
+   ``near_duplicate_emails`` over the active students' ``family_email`` -> a "Family
+   email may be mistyped" review item per pair (``review_ref_email_typo``: its ID is a
+   hash, never the addresses). A typo silently splits a household. The manager fixes
+   the address in TutorBird (and the Zapier Table), and the pending item closes on the
+   next sync once the pair no longer appears; "Not a typo" (rejected) is never asked
+   again for that pair.
 3. sent emails since the last sync (minus an overlap window) -> ``EmailInvoiceParser``
    -> confident matches ``upsert_student_invoices_sent`` (attachments naming a student)
    and ``upsert_invoice_sent_events`` (family fallback), the rest ``add_review_items``.
    Store *every* parsed row (confident or not), and give each review item
    ``source = review_ref_*(row)`` from ``ports.repository``: that is how reads find the
    manager's decision (accepted / reassigned rows count, the rest don't). An invoice
-   email whose unnamed invoices name no month at all also gets a "months guessed from
-   the send date" review item (``review_ref_invoice_months``, rule 3c); it doesn't stop
-   the email from counting.
+   email whose unnamed invoices name no month gets a months question
+   (``review_ref_invoice_months``): "months guessed from the send date" when no month
+   is known at all (rule 3c), "months taken from the email" when the months come from
+   the subject or the other invoices' names (rule 3b, 10 Dec 2026). Asked once per
+   email, also for emails stored before this sync, never for one already answered;
+   it doesn't stop the email from counting.
 3b. received payment emails since the last sync (minus the overlap), when
    ``matching_rules.yaml`` has a ``payments`` block (docs/PAYMENTS.md sections 3-5):
    ``list_payment_emails(payments.query)`` -> ``PaymentEmailParser``. Bank confirmations
@@ -75,7 +78,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from invoice_tracking.domain.enums import Confidence
-from invoice_tracking.domain.households import HouseholdIndex, households_missing_parent_name
+from invoice_tracking.domain.households import (
+    HouseholdIndex,
+    households_missing_parent_name,
+    near_duplicate_emails,
+)
 from invoice_tracking.domain.lessons import StaffDirectory, lesson_record, place_lesson
 from invoice_tracking.domain.models import (
     FamilyPayment,
@@ -111,9 +118,12 @@ from invoice_tracking.ports import (
     UpsertResult,
 )
 from invoice_tracking.ports.repository import (
+    EMAIL_TYPO,
     EVIDENCE_REVIEW_PREFIXES,
+    MONTHS_FROM_EMAIL,
     MONTHS_FROM_SEND_DATE,
     PARENT_NAME_MISSING,
+    review_ref_email_typo,
     review_ref_family_payment,
     review_ref_invoice_email,
     review_ref_invoice_months,
@@ -219,6 +229,7 @@ class SyncService:
         self._stage(report, "tutorbird", lambda: self._tutorbird_stage(report))
         self._stage(report, "attendance", lambda: self._attendance_stage(report))
         self._stage(report, "parent_names", lambda: self._parent_names_stage(report))
+        self._stage(report, "email_typos", lambda: self._email_typos_stage(report))
         self._stage(report, "email", lambda: self._email_stage(report, since))
         if self._payment_rules is not None:
             self._stage(report, "payments", lambda: self._payments_stage(report, now))
@@ -297,6 +308,34 @@ class SyncService:
         ]
         report.review_items_closed += self._repo.supersede_review_items(fixed)
 
+    def _email_typos_stage(self, report: SyncReport) -> None:
+        active = [s for s in self._repo.list_students() if s.active]
+        pairs = near_duplicate_emails(s.family_email for s in active)
+        self._add_reviews(
+            report,
+            [
+                (
+                    review_ref_email_typo(a, b),
+                    ParsedMatch(
+                        target_id=None,
+                        score=0.0,
+                        confidence=Confidence.LOW,
+                        source_text=f"{a}, {b}",
+                        rule_id=EMAIL_TYPO,
+                    ),
+                    None,
+                )
+                for a, b in pairs
+            ],
+        )
+        wanted = {review_ref_email_typo(a, b) for a, b in pairs}
+        fixed = [
+            item.review_id
+            for item in self._repo.list_review_items()  # pending only
+            if item.source.source_id.startswith("email_typo:") and item.source not in wanted
+        ]
+        report.review_items_closed += self._repo.supersede_review_items(fixed)
+
     def _email_stage(self, report: SyncReport, since: datetime) -> None:
         students = self._repo.list_students()  # this sync's, or earlier ones' if it failed
         households = HouseholdIndex.build(students)
@@ -340,12 +379,20 @@ class SyncService:
                 (review_ref_invoice_email(e), e.match, _recipient_issue_key(e.match))
                 for e in summaries
             ]
-            + [
-                (review_ref_invoice_months(e), _months_review(e), None)  # one-off per email
-                for e in summaries
-                if _needs_months_review(e)
-            ],
+            + self._months_questions(),
         )
+
+    def _months_questions(self) -> list[tuple[SourceRef, ParsedMatch, str | None]]:
+        """A months question (one-off) for every stored invoice email that needs one
+        (``_months_rule``) and hasn't been answered: emails read before rule 3b was
+        asked about get theirs too. Months the manager set are skipped, as their
+        answer already replaced the deduced months."""
+        answered = self._repo.list_month_corrections()
+        return [
+            (review_ref_invoice_months(e), _months_review(e, rule), None)
+            for e in self._repo.list_invoice_sent_events(accepted_only=False)
+            if e.email_message_id not in answered and (rule := _months_rule(e))
+        ]
 
     def _payments_stage(self, report: SyncReport, now: datetime) -> None:
         if self._payment_rules is None:  # checked by run()
@@ -442,7 +489,7 @@ class SyncService:
         still_open |= {
             review_ref_invoice_months(e)
             for e in self._repo.list_invoice_sent_events(accepted_only=False)
-            if _needs_months_review(e)
+            if _months_rule(e)
         }
         still_open |= {
             review_ref_staff_payment(p)
@@ -488,17 +535,19 @@ class SyncService:
         report.review_items_added += self._repo.add_review_items(items).inserted
 
 
-def _needs_months_review(event: InvoiceSentEvent) -> bool:
-    """Rule 3c: unnamed invoices with no month anywhere, in an email to a known
-    household (an unknown household is already under review for its recipient)."""
-    return event.months_unknown and event.match.target_id is not None
+def _months_rule(event: InvoiceSentEvent) -> str | None:
+    """The months question an email to a known household needs (an unknown household
+    is already under review for its recipient), or None. Its invoices that name no
+    month were credited to deduced months: from the send date when the email names no
+    month at all (rule 3c), else from the subject or the other invoices' names (3b)."""
+    if event.match.target_id is None or event.unnamed_without_month == 0:
+        return None
+    return MONTHS_FROM_SEND_DATE if event.months_unknown else MONTHS_FROM_EMAIL
 
 
-def _months_review(event: InvoiceSentEvent) -> ParsedMatch:
+def _months_review(event: InvoiceSentEvent, rule: str) -> ParsedMatch:
     """The review item's match: the email's household, flagged for review."""
-    return event.match.model_copy(
-        update={"confidence": Confidence.MEDIUM, "rule_id": MONTHS_FROM_SEND_DATE}
-    )
+    return event.match.model_copy(update={"confidence": Confidence.MEDIUM, "rule_id": rule})
 
 
 # ---- issue keys: identical issues get the same key (shown once, decided together, and
@@ -529,5 +578,5 @@ def _student_issue_key(match: ParsedMatch, student_name: str | None) -> str | No
 def _needs_review(parsed: ParsedInvoiceEmail) -> bool:
     """True if any row from this email goes to the review queue."""
     return any(e.match.needs_review for e in parsed.students) or any(
-        e.match.needs_review or _needs_months_review(e) for e in parsed.family
+        e.match.needs_review or _months_rule(e) for e in parsed.family
     )

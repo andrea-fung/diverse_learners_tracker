@@ -176,9 +176,10 @@ class MonthCorrections(ReviewDecisions, Protocol):
 def resolve_guessed_months(
     repo: MonthCorrections, *, review_id: str, email_message_id: str, months: Sequence[date]
 ) -> None:
-    """ "Months guessed from send date": the manager ticks the months the email's
-    invoices cover. They become the email's months (reconcile spreads its invoices over
-    them, oldest first) and the item is closed as accepted. Raises ``ValueError``
+    """ "Months guessed from send date" / "Months taken from the email": the manager
+    ticks the months the email's invoices cover. They become the email's months
+    (reconcile spreads its invoices over them, oldest first) and the item is closed as
+    accepted. Raises ``ValueError``
     (before writing) if no month is ticked."""
     repo.correct_invoice_months(email_message_id, months)
     repo.decide(review_id, ReviewDecision.ACCEPTED)
@@ -294,3 +295,10 @@ def undo_cash_paid(repo: ReviewDecisions, *, household_id: str, billing_month: d
     """A month marked **Paid** by mistake (the "Paid by hand" list): the mark is
     deleted, and the next reconcile puts its "Cash/cheque payment" item back."""
     repo.unmark_cash_payment(household_id, billing_month)
+
+
+def dismiss_email_typo(repo: ReviewDecisions, *, review_id: str) -> None:
+    """ "Family email may be mistyped" answered **Not a typo**: the two addresses are
+    really different, and that pair isn't asked about again. A real typo is fixed in
+    TutorBird instead; the card then closes by itself on the next sync."""
+    repo.decide(review_id, ReviewDecision.REJECTED)

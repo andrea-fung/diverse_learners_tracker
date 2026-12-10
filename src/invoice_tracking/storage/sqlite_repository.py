@@ -879,6 +879,14 @@ class SqliteRepository:
                 },
             )
 
+    def list_month_corrections(self) -> dict[str, tuple[date, ...]]:
+        return {
+            r["email_message_id"]: tuple(
+                date.fromisoformat(m) for m in json.loads(r["months_json"])
+            )
+            for r in self._rows("SELECT * FROM invoice_month_corrections")
+        }
+
     def list_cash_payments(self) -> Sequence[CashPayment]:
         return [
             CashPayment(
@@ -1214,12 +1222,15 @@ def _with_corrected_months(
     corrections: Mapping[str, tuple[date, ...]],
     counts: Mapping[str, int] | None = None,
 ) -> InvoiceSentEvent:
-    """Apply the manager's answers: months for an email whose invoices named none, and
-    an invoice count for an email with nothing attached whose invoices were sent."""
+    """Apply the manager's answers: the months an email's month-less invoices cover
+    (they replace the months guessed from the send date, rule 3c, or taken from the
+    email, rule 3b; months that invoices' own filenames name are always kept), and an
+    invoice count for an email with nothing attached whose invoices were sent."""
     update: dict[str, object] = {}
     months = corrections.get(event.email_message_id)
-    if months and not event.billing_months:
-        update["billing_months"] = months
+    if months:
+        named = {m for m, _ in event.unnamed_by_month}
+        update["billing_months"] = tuple(sorted(set(months) | named))
     count = (counts or {}).get(event.email_message_id)
     if count and not event.invoice_attachments:
         update.update(invoice_attachments=count, unnamed_invoice_count=count)

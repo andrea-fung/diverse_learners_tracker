@@ -421,6 +421,9 @@ class InMemoryRepository:
                 update={"decision": ReviewDecision.SUPERSEDED}
             )
 
+    def list_month_corrections(self) -> dict[str, tuple[date, ...]]:
+        return {**dict.fromkeys(self.invoice_counts, ()), **self.month_corrections}
+
     def list_cash_payments(self) -> Sequence[CashPayment]:
         return [self.cash_payments[k] for k in sorted(self.cash_payments)]
 

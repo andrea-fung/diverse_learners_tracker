@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -464,10 +464,11 @@ def _monthless_email(to: str, subject: str = "Your invoice") -> RawEmail:
 
 
 def _run_with(
-    settings: Settings, repo: InMemoryRepository, clock: FakeClock, email: RawEmail
+    settings: Settings, repo: InMemoryRepository, clock: FakeClock, email: RawEmail | None = None
 ) -> SyncReport:
     clock.current += timedelta(hours=1)
-    return _service(settings, repo, clock, email_reader=FakeEmailReader([email])).run()
+    emails = [email] if email else []
+    return _service(settings, repo, clock, email_reader=FakeEmailReader(emails)).run()
 
 
 def test_email_with_no_month_anywhere_gets_a_months_review_and_still_counts(
@@ -485,13 +486,47 @@ def test_email_with_no_month_anywhere_gets_a_months_review_and_still_counts(
     assert [e.email_message_id for e in counted] == ["msg-monthless"]
 
 
-def test_months_review_closes_once_the_email_names_a_month(
+def test_months_question_follows_the_email_once_its_subject_names_a_month(
     settings: Settings, repo: InMemoryRepository, clock: FakeClock
 ) -> None:
+    """Re-read with a month in the subject, the invoices still name none: the months
+    are now taken from the subject (rule 3b), so the same question asks to confirm
+    them instead of closing."""
     to = "parent.example@family.example.test"
     _run_with(settings, repo, clock, _monthless_email(to))
     report = _run_with(settings, repo, clock, _monthless_email(to, "Invoice for October"))
-    assert report.review_items_closed == 1
+    assert report.review_items_closed == 0
+    (item,) = repo.list_review_items()
+    assert item.match.rule_id == "months_from_email"
+
+
+def test_months_from_the_email_are_asked_once_and_not_after_an_answer(
+    settings: Settings, repo: InMemoryRepository, clock: FakeClock
+) -> None:
+    to = "parent.example@family.example.test"
+    _run_with(settings, repo, clock, _monthless_email(to, "Invoice for October"))
+    (item,) = repo.list_review_items()
+    assert item.source.source_id == "invoice_months:msg-monthless:fam-example"
+    assert item.match.rule_id == "months_from_email"
+    repo.correct_invoice_months("msg-monthless", [date(2026, 10, 1)])
+    repo.decide(item.review_id, ReviewDecision.ACCEPTED)
+    _run_with(settings, repo, clock, _monthless_email(to, "Invoice for October"))
+    assert repo.list_review_items() == []
+
+
+def test_months_question_for_an_email_stored_before_this_sync(
+    settings: Settings, repo: InMemoryRepository, clock: FakeClock
+) -> None:
+    """An email read by an earlier sync (outside this sync's window) still gets its
+    question; one whose months the manager already set doesn't."""
+    to = "parent.example@family.example.test"
+    _run_with(settings, repo, clock, _monthless_email(to, "Invoice for October"))
+    repo.review_items.clear()  # as if stored before months questions were asked
+    _run_with(settings, repo, clock)  # reads no email
+    assert [i.match.rule_id for i in repo.list_review_items()] == ["months_from_email"]
+    repo.review_items.clear()
+    repo.count_invoices_as_sent("msg-monthless", 1)  # answered in another card
+    _run_with(settings, repo, clock)
     assert repo.list_review_items() == []
 
 
@@ -911,3 +946,54 @@ def test_attendance_is_synced(
     report = _service(settings, repo, clock, tutorbird=source).run()
     assert report.results["attendance"].inserted == 1
     assert [a.attendance for a in repo.list_attendance()] == ["Absent"]
+
+
+# ---- family emails that look mistyped (docs/adr/0015) ----------------------------------
+
+TYPO = "parent.exmaple@family.example.test"  # "example" with two letters swapped
+
+
+def _with_typo() -> FakeTutorBirdSource:
+    """Jordan Sample's family email set to a near copy of the Example family's."""
+    source = FakeTutorBirdSource.from_fixtures()
+    source.students = [
+        s.model_copy(update={"family_email": TYPO}) if s.family_id == "fam-sample" else s
+        for s in source.students
+    ]
+    return source
+
+
+def _typo_items(repo: InMemoryRepository) -> list[ReviewItem]:
+    return [i for i in repo.list_review_items() if i.source.source_id.startswith("email_typo:")]
+
+
+def test_mistyped_family_email_is_reviewed_and_closes_once_fixed(
+    settings: Settings, repo: InMemoryRepository, clock: FakeClock
+) -> None:
+    _service(settings, repo, clock, tutorbird=_with_typo()).run()
+    (item,) = _typo_items(repo)
+    assert item.match.source_text == f"parent.example@family.example.test, {TYPO}"
+    assert item.match.rule_id == "email_typo"
+    assert "@" not in item.review_id  # never the addresses in the ID
+    clock.current += timedelta(hours=1)
+    _service(settings, repo, clock, tutorbird=_with_typo()).run()
+    assert len(_typo_items(repo)) == 1  # asked once
+    # Fixed in TutorBird: the card closes on the next sync.
+    clock.current += timedelta(hours=1)
+    report = _service(settings, repo, clock).run()
+    assert _typo_items(repo) == []
+    assert report.review_items_closed >= 1
+
+
+def test_not_a_typo_is_never_asked_again(
+    settings: Settings, repo: InMemoryRepository, clock: FakeClock
+) -> None:
+    from invoice_tracking.services.review import dismiss_email_typo
+
+    _service(settings, repo, clock, tutorbird=_with_typo()).run()
+    (item,) = _typo_items(repo)
+    dismiss_email_typo(repo, review_id=item.review_id)
+    clock.current += timedelta(hours=1)
+    _service(settings, repo, clock, tutorbird=_with_typo()).run()
+    assert _typo_items(repo) == []
+    assert repo.review_items[item.review_id].decision is ReviewDecision.REJECTED

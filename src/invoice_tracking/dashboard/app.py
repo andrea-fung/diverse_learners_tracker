@@ -21,7 +21,9 @@ import streamlit as st
 
 from invoice_tracking.dashboard.view_model import (
     CASH_PAYMENT_KIND,
+    EMAIL_TYPO_KIND,
     LESSON_KIND,
+    MONTHS_FROM_EMAIL_KIND,
     PARENT_NAME_KIND,
     PAYER_NOT_ON_FILE_KIND,
     PAYER_SEVERAL_KIND,
@@ -43,6 +45,7 @@ from invoice_tracking.services.reconciliation import ReconciliationService
 from invoice_tracking.services.review import (
     LinkedStudent,
     add_parent_name,
+    dismiss_email_typo,
     dismiss_parent_name,
     mark_cash_paid,
     reject_not_invoice,
@@ -147,6 +150,8 @@ _KIND_ACCENT = {
     "Student from another family": ("otherfamily", PALETTE["sky"]),
     "No invoice attached": ("noattach", PALETTE["amber"]),
     "Months guessed from send date": ("months", PALETTE["teal"]),
+    MONTHS_FROM_EMAIL_KIND: ("emailmonths", PALETTE["teal"]),
+    EMAIL_TYPO_KIND: ("typo", PALETTE["coral"]),
     "Staff payment": ("staff", PALETTE["sky"]),
     LESSON_KIND: ("lesson", PALETTE["teal"]),
     PAYER_NOT_ON_FILE_KIND: ("payer", PALETTE["coral"]),
@@ -213,6 +218,13 @@ _ISSUE_HELP = {
     "Which student?": "The attachment names a student the tracker couldn't confirm.",
     "Student from another family": "The attachment names a student from a different "
     "family than the one it was sent to.",
+    MONTHS_FROM_EMAIL_KIND: "Some invoices name no month, so the tracker counted them "
+    "for the months in the subject or the other invoices' names. Untick any month they "
+    "don't cover, tick any they do.",
+    EMAIL_TYPO_KIND: "These two family emails differ by a letter or two. If one is a "
+    "typo, the tracker treats siblings with them as separate families, and invoices may "
+    "not arrive. Fix it in TutorBird (and the Zapier students Table): this card then "
+    "closes on the next sync.",
     "Months guessed from send date": "No month in the filenames or subject, so the "
     "month was guessed from when it was sent.",
     "Staff payment": "A bank e-transfer confirmation to someone who isn't in staff.yaml. "
@@ -269,6 +281,19 @@ def _show_emails(item: ReviewRow) -> None:
             f"</div>"
             f'<div class="it-row"><span class="it-label">Length</span>'
             f"<span>{escape(length)}</span></div></div>",
+            unsafe_allow_html=True,
+        )
+    elif item.kind == EMAIL_TYPO_KIND:
+        st.markdown(
+            '<div class="it-email">'
+            + "".join(
+                f'<div class="it-row"><span class="it-label">Email</span>'
+                f"<span>{escape(a.address)}"
+                + (f' <span class="it-muted">({escape(a.parent)})</span>' if a.parent else "")
+                + "</span></div>"
+                for a in item.addresses
+            )
+            + "</div>",
             unsafe_allow_html=True,
         )
     elif item.kind == CASH_PAYMENT_KIND:
@@ -741,14 +766,26 @@ def _guessed_months(item: ReviewRow) -> None:
 
 
 def _month_checklist(item: ReviewRow, key: str) -> list[date]:
-    """Checkboxes for the 4 months up to the send month, the guess pre-ticked."""
+    """Checkboxes for the 4 months up to the send month, the guess (or the months taken
+    from the email) pre-ticked."""
     return [
         month
         for month in item.month_options
         if st.checkbox(
-            f"{month:%B %Y}", value=month == item.guessed_month, key=f"{key}-{month:%Y-%m}"
+            f"{month:%B %Y}",
+            value=month == item.guessed_month or month in item.deduced_months,
+            key=f"{key}-{month:%Y-%m}",
         )
     ]
+
+
+def _email_typo(item: ReviewRow) -> None:
+    """ "Family email may be mistyped": fix it in TutorBird (the card closes on the next
+    sync), or "Not a typo" (never asked again for this pair)."""
+    key = f"flow-{item.review_id}"
+    st.markdown("**Is one of these a typo?** If so, fix it in TutorBird.")
+    if st.button("Not a typo: both are right", key=f"{key}-dismiss"):
+        _save(key, lambda repo: dismiss_email_typo(repo, review_id=item.review_id))
 
 
 def _no_invoice_attached(item: ReviewRow) -> None:
@@ -824,7 +861,7 @@ def _review_actions(item: ReviewRow, data: DashboardData) -> None:
         _student_from_another_family(item)
     elif item.kind == "Which student?" and data.students:
         _which_student(item, data)
-    elif item.kind == "Months guessed from send date":
+    elif item.kind in ("Months guessed from send date", MONTHS_FROM_EMAIL_KIND):
         _guessed_months(item)
     elif item.kind == "No invoice attached":
         _no_invoice_attached(item)
@@ -838,6 +875,8 @@ def _review_actions(item: ReviewRow, data: DashboardData) -> None:
         _parent_name_missing(item)
     elif item.kind == CASH_PAYMENT_KIND and not data.is_placeholder:
         _cash_payment(item)
+    elif item.kind == EMAIL_TYPO_KIND and not data.is_placeholder:
+        _email_typo(item)
     else:
         accept, reject = st.columns(2)
         # TODO(task: dashboard): call ReviewDecisions.decide, offer Reassign.
@@ -988,6 +1027,13 @@ _MATRIX_CSS = """
 """
 
 
+#: Hover text of a matrix cell counted from months not confirmed yet.
+_UNCONFIRMED_HINT = (
+    "Months unconfirmed: this month was counted from months the tracker worked out. "
+    "Answer its months question in the Review queue."
+)
+
+
 def _matrix_html(matrix: InvoiceMatrix) -> str:
     """The Invoices matrix as an HTML table: students down, invoice months across.
     Every name is escaped."""
@@ -995,8 +1041,13 @@ def _matrix_html(matrix: InvoiceMatrix) -> str:
     body = []
     for student, cells in matrix.rows:
         tds = "".join(
-            f'<td style="background:{MATRIX_COLOURS[c]}">{c.value}</td>' if c else "<td></td>"
-            for c in cells
+            "<td></td>"
+            if c is None
+            else f'<td style="background:{MATRIX_COLOURS[c]}" title="{_UNCONFIRMED_HINT}">'
+            f"{c.value} ?</td>"
+            if (student, month) in matrix.unconfirmed
+            else f'<td style="background:{MATRIX_COLOURS[c]}">{c.value}</td>'
+            for c, month in zip(cells, matrix.months, strict=True)
         )
         body.append(f'<tr><th scope="row">{escape(student)}</th>{tds}</tr>')
     return (
@@ -1067,7 +1118,13 @@ def _show_invoice_matrix(matrix: InvoiceMatrix) -> None:
         "(on time or late), not paid in full yet</span>"
         + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.TODO])}TODO: not sent "
         "(due or overdue)</span>"
-        + "<span>Blank: no invoice due that month</span></div>"
+        + "<span>Blank: no invoice due that month</span>"
+        + (
+            "<span>?: months unconfirmed, a question waits in the Review queue</span>"
+            if matrix.unconfirmed
+            else ""
+        )
+        + "</div>"
         + _matrix_html(matrix),
         unsafe_allow_html=True,
     )

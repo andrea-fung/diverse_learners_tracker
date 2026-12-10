@@ -103,7 +103,9 @@ flowchart TD
 ## 6. Months guessed from send date
 
 The email's unnamed invoices name no month anywhere, so the month was guessed from the
-send date (the invoices count for the guess until answered).
+send date (the invoices count for the guess until answered, and the Invoices tab shows
+"?" on that month's cells). When the subject or other filenames give the months, the
+question is "Months taken from the email" instead (section 12).
 
 ```mermaid
 %%{init: {'theme': 'default'}}%%
@@ -198,6 +200,34 @@ family, its students, the invoice month and when the invoice was first sent.
   that month.
 - **Marked by mistake:** **Undo** it in the "Paid by hand" list below the cards. The
   month goes back to yellow and the card returns.
+
+## 12. Months taken from the email
+
+Some of the email's invoices name no month, so the tracker counted them for the months
+in the subject ("Invoice for August and September") or the other invoices' names (rule
+3b, added 10 Dec 2026). They count for those months until answered, and the Invoices
+tab shows "?" on the cells they affect.
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    A["MONTHS TAKEN FROM THE EMAIL"] --> Q{"Which months does this invoice cover?<br/>(the months the tracker used pre-ticked)"}
+    Q -- "Confirm (at least one month)" --> OK["Those months become the email's months<br/>(months an invoice's own name gives are kept);<br/>its month-less invoices are spread over them. Never asked again."]
+```
+
+Asked once per email, including emails read before this card existed; never for one
+whose months were already answered in another card.
+
+## 13. Family email may be mistyped
+
+Two active students' family emails differ by a letter or two on the same domain
+(`near_duplicate_emails`, added 10 Dec 2026). If one is a typo, siblings with them are
+treated as separate families, and that family's invoices may not reach them. The card
+shows both addresses, each with its family.
+
+- **Fix it in TutorBird** (and the Zapier students Table): the card **closes by
+  itself** on the next sync, once the two addresses no longer look alike.
+- **Not a typo: both are right**: the card closes and isn't raised again for that pair.
 
 ## Below the cards
 

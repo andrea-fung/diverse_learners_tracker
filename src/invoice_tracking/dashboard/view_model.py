@@ -22,7 +22,14 @@ from invoice_tracking.domain.enums import (
     InvoiceStatus,
 )
 from invoice_tracking.domain.households import HouseholdIndex, normalize_email
-from invoice_tracking.domain.models import InvoiceFinding, RawEmail, StaffBalance, StaffWeek
+from invoice_tracking.domain.models import (
+    InvoiceFinding,
+    InvoiceSentEvent,
+    RawEmail,
+    ReviewItem,
+    StaffBalance,
+    StaffWeek,
+)
 from invoice_tracking.notifications.templates import name_lookups
 from invoice_tracking.parsers.email_parser import (
     NO_INVOICE_ATTACHMENT,
@@ -31,6 +38,7 @@ from invoice_tracking.parsers.email_parser import (
     STUDENT_IN_OTHER_FAMILY,
 )
 from invoice_tracking.ports import Repository
+from invoice_tracking.ports.repository import MONTHS_FROM_EMAIL
 from invoice_tracking.services.reconciliation import billing_month_for
 
 STATUS_LABELS: dict[InvoiceStatus, str] = {
@@ -76,6 +84,9 @@ class InvoiceMatrix:
 
     months: tuple[date, ...] = ()
     rows: tuple[tuple[str, tuple[MatrixCell | None, ...]], ...] = ()
+    #: ``(row label, month)`` cells counted from deduced months whose question in the
+    #: Review queue is still unanswered ("months unconfirmed").
+    unconfirmed: frozenset[tuple[str, date]] = frozenset()
 
 
 def invoice_matrix(
@@ -84,10 +95,12 @@ def invoice_matrix(
     *,
     max_months: int | None = None,
     paid: Container[tuple[str, date]] = (),
+    unconfirmed: Container[tuple[str, date]] = (),
 ) -> InvoiceMatrix:
     """Build the matrix from ``(student ID, invoice month, status)`` entries. A student
     with several due dates billing the same month (or in two findings) gets TODO if any
     of them isn't sent. A sent cell whose ``(student ID, month)`` is in ``paid`` is PAID.
+    A shown cell whose ``(student ID, month)`` is in ``unconfirmed`` is flagged.
     Rows are sorted by ``labels[student ID]``. With ``max_months``, only the latest
     that-many months are shown (``dashboard.matrix_months``), and a student with nothing
     in them has no row."""
@@ -108,6 +121,12 @@ def invoice_matrix(
         months=months,
         rows=tuple(
             (labels.get(sid, sid), tuple(cells[sid].get(m) for m in months)) for sid in order
+        ),
+        unconfirmed=frozenset(
+            (labels.get(sid, sid), m)
+            for sid in order
+            for m in months
+            if m in cells[sid] and (sid, m) in unconfirmed
         ),
     )
 
@@ -238,6 +257,8 @@ class ReviewRow:
     guessed_month: date | None = None
     #: "No invoice attached": the months the email names (subject), if any.
     known_months: tuple[date, ...] = ()
+    #: "Months taken from the email": the months the tracker used (pre-ticked).
+    deduced_months: tuple[date, ...] = ()
     #: "Which staff member taught this?": when the lesson started and how long it was
     #: (``source_text`` is the lesson's title).
     lesson_starts_at: datetime | None = None
@@ -376,6 +397,10 @@ PAYER_NOT_ON_FILE_KIND = "Payer not on file"
 PAYER_SEVERAL_KIND = "Payer matches several families"
 #: A family with no parent's name in TutorBird.
 PARENT_NAME_KIND = "Parent name missing"
+#: Two family emails that differ by a letter or two (docs/adr/0015).
+EMAIL_TYPO_KIND = "Family email may be mistyped"
+#: Invoices naming no month, credited to the months in the subject or other filenames.
+MONTHS_FROM_EMAIL_KIND = "Months taken from the email"
 #: Has a cash/cheque family paid this month's invoice? (docs/PAYMENTS.md section 8)
 CASH_PAYMENT_KIND = "Cash/cheque payment"
 #: Added to the Invoices matrix row of a student whose family pays by cash or cheque.
@@ -383,7 +408,7 @@ CASH_MARK = " (cash/cheque)"
 
 #: Review kinds whose ``source_id`` doesn't name an email after the first ":".
 _NOT_EMAIL_KINDS = frozenset(
-    {"staff_payment", "family_payment", "lesson", "parent_name", "cash_payment"}
+    {"staff_payment", "family_payment", "lesson", "parent_name", "cash_payment", "email_typo"}
 )
 
 #: Review item labels, by the kind of row it is about and the rule that sent it to review.
@@ -394,7 +419,9 @@ _REVIEW_KINDS = {
     ("invoice_email", "recipient_several_families"): "Sent to several families",
     ("invoice_email", "no_invoice_attachment"): "No invoice attached",
     ("invoice_email", None): "Invoice email",
+    ("invoice_months", MONTHS_FROM_EMAIL): MONTHS_FROM_EMAIL_KIND,
     ("invoice_months", None): "Months guessed from send date",
+    ("email_typo", None): EMAIL_TYPO_KIND,
     ("staff_payment", None): "Staff payment",
     ("lesson", None): LESSON_KIND,
     ("family_payment", "payer_several_families"): PAYER_SEVERAL_KIND,
@@ -473,6 +500,18 @@ def load_dashboard_data(
     for sid, household in family_of_student.items():
         if household in cash_households:
             labels[sid] += CASH_MARK
+    all_events = repository.list_invoice_sent_events(accepted_only=False)
+    event_of = {e.email_message_id: e for e in all_events}
+    review_items = repository.list_review_items()  # pending only
+    unconfirmed = {
+        (sid, month)
+        for item in review_items
+        if item.source.source_id.startswith("invoice_months:") and item.match.target_id
+        for month in _unconfirmed_months(
+            item, event_of.get(item.source.source_id.split(":")[1]), billing_month
+        )
+        for sid in students_of_household.get(item.match.target_id, ())
+    }
     paid_months = {
         (f.family_id, f.billing_month)
         for f in repository.list_family_payment_findings()
@@ -486,6 +525,7 @@ def load_dashboard_data(
         ),
         labels,
         max_months=matrix_months,
+        unconfirmed=unconfirmed,
         paid={
             (sid, month)
             for household, month in paid_months
@@ -515,12 +555,12 @@ def load_dashboard_data(
             return student_names.get(target, target)
         if kind == "staff_payment":
             return staff_names.get(target, target)
-        if kind == "parent_name":
-            return None  # the family has no name to suggest
+        if kind in ("parent_name", "email_typo"):
+            return None  # nothing to suggest
         return family(target, [s.student_id for s in households.get(target, ())])
 
     review = []
-    pending = sorted(repository.list_review_items(), key=lambda i: i.review_id)  # pending only
+    pending = sorted(review_items, key=lambda i: i.review_id)
     groups: dict[str, list[str]] = {}
     message_of: dict[str, str] = {}
     for item in pending:
@@ -544,7 +584,6 @@ def load_dashboard_data(
         if any(i.source.source_id.startswith("lesson:") for i in pending)
         else {}
     )
-    all_events = repository.list_invoice_sent_events(accepted_only=False)
     household_of_message = {
         e.email_message_id: e.match.target_id for e in all_events if e.match.target_id
     }
@@ -622,7 +661,8 @@ def load_dashboard_data(
                 ),
                 addresses=(
                     _address_options(item.match.source_text, index, family)
-                    if item.match.rule_id in recipient_rules and kind == "invoice_email"
+                    if (item.match.rule_id in recipient_rules and kind == "invoice_email")
+                    or kind == "email_typo"
                     else ()
                 ),
                 students=tuple(
@@ -651,6 +691,9 @@ def load_dashboard_data(
                         message_of[item.review_id],
                         sent_on_of_message.get(message_of[item.review_id]),
                         billing_month,
+                        months_of_message.get(message_of[item.review_id], ())
+                        if item.match.rule_id == MONTHS_FROM_EMAIL
+                        else (),
                     )
                     if kind == "invoice_months" and item.review_id in message_of
                     else {}
@@ -747,11 +790,23 @@ def _recipient_family(
 
 
 def _month_choices(
-    message_id: str, sent_on: date | None, billing_month: BillingMonth
+    message_id: str,
+    sent_on: date | None,
+    billing_month: BillingMonth,
+    deduced: Sequence[date] = (),
 ) -> dict[str, Any]:
-    """The months to tick for a "months guessed" item: the 4 months up to the send
-    month, oldest first, and the tracker's guess (the month billed by the due date whose
-    window the email fell in, for invoices due on the 1st)."""
+    """The months to tick for a months question: the 4 months up to the send month,
+    oldest first, and what to pre-tick. "Months guessed from send date": the tracker's
+    guess (the month billed by the due date whose window the email fell in, for
+    invoices due on the 1st). "Months taken from the email": the ``deduced`` months it
+    used (added to the options if older)."""
+    if deduced:
+        months = set(_month_choices(message_id, sent_on, billing_month).get("month_options", ()))
+        return {
+            "email_message_id": message_id,
+            "month_options": tuple(sorted(months | set(deduced))),
+            "deduced_months": tuple(deduced),
+        }
     if sent_on is None:
         return {"email_message_id": message_id}
     send_month = sent_on.replace(day=1)
@@ -766,6 +821,19 @@ def _month_choices(
         "month_options": tuple(reversed(options)),
         "guessed_month": billing_month_for(due, billing_month),
     }
+
+
+def _unconfirmed_months(
+    item: ReviewItem, event: InvoiceSentEvent | None, billing_month: BillingMonth
+) -> tuple[date, ...]:
+    """The months a pending months question's email was counted toward: the months it
+    took from the email (rule 3b), or the month guessed from its send date (3c)."""
+    if event is None:
+        return ()
+    if item.match.rule_id == MONTHS_FROM_EMAIL:
+        return event.billing_months
+    guess = _month_choices(event.email_message_id, event.sent_on, billing_month)
+    return (guess["guessed_month"],)
 
 
 def _address_options(

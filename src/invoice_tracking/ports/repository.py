@@ -12,6 +12,7 @@ unchanged and is reported as ``unchanged``.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -146,6 +147,20 @@ EVIDENCE_REVIEW_PREFIXES = (
 
 #: Rule ID of the "months guessed from the send date" review item (rule 3c).
 MONTHS_FROM_SEND_DATE = "months_from_send_date"
+#: Rule ID of the "months taken from the email" review item (rule 3b): invoices naming
+#: no month, credited to the months in the subject or the other invoices' names.
+MONTHS_FROM_EMAIL = "months_from_email"
+#: Rule ID of the "Family email may be mistyped" review item (docs/adr/0015).
+EMAIL_TYPO = "email_typo"
+
+
+def review_ref_email_typo(address_a: str, address_b: str) -> SourceRef:
+    """ "Family email may be mistyped" for one pair of family emails that differ by a
+    letter or two (``near_duplicate_emails``). The ID is a hash of the pair, so it
+    never holds the addresses (they're only in the item's ``source_text``)."""
+    pair = "|".join(sorted((address_a, address_b)))
+    digest = hashlib.sha256(pair.encode("utf-8")).hexdigest()[:16]
+    return SourceRef(source=Source.TUTORBIRD_ZAPIER_TABLES, source_id=f"email_typo:{digest}")
 
 
 #: Separates households in a decided target that counts for several families ("sent to
@@ -277,6 +292,12 @@ class Repository(Protocol):
 
     def list_resolved_email_checks(self) -> set[str]:
         """Message IDs of short emails the manager marked "Resolved"."""
+        ...
+
+    def list_month_corrections(self) -> dict[str, tuple[date, ...]]:
+        """``{email message ID: months}`` of every email the manager answered a months
+        or count question for (``correct_invoice_months``, ``count_invoices_as_sent``;
+        months empty when only the count was set)."""
         ...
 
     def list_cash_payments(self) -> Sequence[CashPayment]:

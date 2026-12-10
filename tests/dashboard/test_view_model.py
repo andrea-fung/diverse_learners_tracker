@@ -586,3 +586,118 @@ def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
             marked_on=date(2026, 10, 9),
         )
     ]
+
+
+# ---- Months taken from the email (rule 3b) and mistyped family emails
+
+
+def _months_from_email_item(store: InMemoryRepository) -> str:
+    """An email to Pat Example's family (s1, s2) on 3 Nov with one invoice naming no
+    month, counted for October from its subject; its question is pending."""
+    from invoice_tracking.domain.models import InvoiceSentEvent
+    from invoice_tracking.ports.repository import MONTHS_FROM_EMAIL, review_ref_invoice_months
+
+    event = InvoiceSentEvent(
+        email_message_id="m5",
+        sent_on=date(2026, 11, 3),
+        invoice_attachments=1,
+        unnamed_invoice_count=1,
+        billing_months=(OCT,),
+        match=ParsedMatch(
+            target_id="fam-a",
+            score=1.0,
+            confidence=Confidence.HIGH,
+            source_text="parent@example.test",
+            rule_id="recipient_email",
+        ),
+    )
+    store.upsert_invoice_sent_events([event])
+    ref = review_ref_invoice_months(event)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    store.add_review_items(
+        [ReviewItem(review_id=review_id, source=ref, match=_match("fam-a", MONTHS_FROM_EMAIL))]
+    )
+    return review_id
+
+
+def test_months_taken_from_the_email_card(store: InMemoryRepository) -> None:
+    review_id = _months_from_email_item(store)
+    (row,) = [r for r in load_dashboard_data(store).review if r.review_id == review_id]
+    assert row.kind == "Months taken from the email"
+    assert row.email_message_id == "m5"
+    assert row.deduced_months == (OCT,)
+    assert row.guessed_month is None
+    assert row.month_options == (
+        date(2026, 8, 1),
+        date(2026, 9, 1),
+        date(2026, 10, 1),
+        date(2026, 11, 1),
+    )
+
+
+def test_cells_counted_from_unconfirmed_months_are_flagged(store: InMemoryRepository) -> None:
+    review_id = _months_from_email_item(store)
+    matrix = load_dashboard_data(store).invoice_matrix
+    # October (due 1 Nov) for both of the family's students; September isn't affected.
+    assert matrix.unconfirmed == {("Alex Example", OCT), ("Jamie Example", OCT)}
+    store.decide(review_id, ReviewDecision.ACCEPTED)
+    assert load_dashboard_data(store).invoice_matrix.unconfirmed == frozenset()
+
+
+def test_guessed_month_cells_are_flagged_too(store: InMemoryRepository) -> None:
+    """Rule 3c: the month guessed from the send date (3 Nov: the invoice due 1 Nov,
+    so October)."""
+    from invoice_tracking.domain.models import InvoiceSentEvent
+    from invoice_tracking.ports.repository import MONTHS_FROM_SEND_DATE, review_ref_invoice_months
+
+    event = InvoiceSentEvent(
+        email_message_id="m6",
+        sent_on=date(2026, 11, 3),
+        invoice_attachments=1,
+        unnamed_invoice_count=1,
+        match=_match("fam-a", "recipient_email").model_copy(update={"confidence": Confidence.HIGH}),
+    )
+    store.upsert_invoice_sent_events([event])
+    ref = review_ref_invoice_months(event)
+    store.add_review_items(
+        [
+            ReviewItem(
+                review_id=f"{ref.source.value}:{ref.source_id}",
+                source=ref,
+                match=_match("fam-a", MONTHS_FROM_SEND_DATE),
+            )
+        ]
+    )
+    assert load_dashboard_data(store).invoice_matrix.unconfirmed == {
+        ("Alex Example", OCT),
+        ("Jamie Example", OCT),
+    }
+
+
+def test_email_typo_card_lists_both_addresses_with_their_families(
+    store: InMemoryRepository,
+) -> None:
+    from invoice_tracking.ports.repository import EMAIL_TYPO, review_ref_email_typo
+
+    a, b = "pat.example@mail.test", "pat.exmaple@mail.test"
+    store.upsert_students(
+        [
+            _student("s1", "Alex Example", "Pat Example").model_copy(update={"family_email": a}),
+            _student("s3", "Jordan Sample", "Sam Sample", "fam-b").model_copy(
+                update={"family_email": b}
+            ),
+        ]
+    )
+    ref = review_ref_email_typo(a, b)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    store.add_review_items(
+        [ReviewItem(review_id=review_id, source=ref, match=_match(None, EMAIL_TYPO, f"{a}, {b}"))]
+    )
+    (row,) = [r for r in load_dashboard_data(store).review if r.review_id == review_id]
+    assert row.kind == "Family email may be mistyped"
+    assert row.proposed is None
+    assert row.emails == ()
+    assert [(x.address, x.parent) for x in row.addresses] == [
+        (a, "Pat Example"),
+        (b, "Sam Sample"),
+    ]

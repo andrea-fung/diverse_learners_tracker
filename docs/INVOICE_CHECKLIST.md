@@ -118,15 +118,17 @@ These are guesses in the code today. Check them before building on them.
       [schedules.py](../src/invoice_tracking/domain/schedules.py): monthly,
       weekly, every *n* weeks.
       Tests: `tests/domain/test_schedules.py`.
-- [ ] **Group students into households.** Done in
+- [x] **Group students into households.** Done in
       [households.py](../src/invoice_tracking/domain/households.py):
       `HouseholdIndex.build`, `.group(students)` (household → its students) and
-      `.household_for_family(family_id)` (Zapier invoice → household). Still to do:
-      call them where a family is meant, as each of those stubs is built:
-      `ReconciliationService.run` (step 5), the email parser (step 3) and
-      `fetch_invoices`.
-- [ ] **Flag mistyped family emails.** `near_duplicate_emails` (done) -> a review item
-      per pair at sync (TODO in sync.py), shown on the dashboard.
+      `.household_for_family(family_id)` (Zapier invoice → household). Used wherever a
+      family is meant: sync, the email and payment parsers, reconcile and the
+      dashboard.
+- [x] **Flag mistyped family emails** (10 Dec 2026). Each sync runs
+      `near_duplicate_emails` over the active students' family emails and adds a
+      "Family email may be mistyped" card per pair ([REVIEW_QUEUE.md](REVIEW_QUEUE.md)
+      section 13). The card closes by itself once the address is fixed in TutorBird;
+      "Not a typo" is never asked again for that pair. None on the real data (10 Dec).
 - [x] **Due dates per family, active students only.** `family_due_dates` in
       reconciliation.py.
       Tests: `test_family_due_dates_counts_only_active_siblings`,
@@ -348,7 +350,7 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       the database for deduplication.) The page shows placeholder data only when there is no database yet. The
       "family paid" column was dropped (payments aren't tracked). Tests:
       `tests/dashboard/test_view_model.py`.
-- [ ] **Invoices tab.** A matrix since 9 Dec 2026 (it replaced the list of overdue and
+- [x] **Invoices tab.** A matrix since 9 Dec 2026 (it replaced the list of overdue and
       due rows): one row per student, one column per invoice month (the month billed,
       e.g. October 2026 for due 1 Nov). Cells: **INVOICED** (yellow, sent on time or
       late), **TODO** (light red, due or overdue), blank (nothing due). Design:
@@ -358,8 +360,11 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
   - [x] **Paid invoices in green** (9 Dec 2026): a sent month the family's e-transfers
         cover is PAID (green); INVOICED (yellow) means sent but not paid in full
         ([PAYMENTS.md](PAYMENTS.md) section 6.3).
-  - [ ] Cash/cheque families marked **Paid** from the Review queue (PAYMENTS.md step 7).
-  - [ ] Mark cells "months unconfirmed" while a months question is unanswered.
+  - [x] Cash/cheque families marked **Paid** from the Review queue (10 Dec 2026,
+        PAYMENTS.md step 7, [ADR 0018](adr/0018-cash-and-cheque-payments-marked-in-review.md)).
+  - [x] Mark cells "months unconfirmed" while a months question is unanswered (10 Dec
+        2026): such a cell shows "?", with a hover note and a legend entry. It covers
+        both months questions (rules 3b and 3c).
 - [x] **Incomplete emails.** Listed at the bottom of the Review queue tab: family, sent
       date, months covered, "found of expected" invoices, and which (student, month) is
       missing. A **Resolved** button hides one for good (`resolved_email_checks`, schema
@@ -402,17 +407,26 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       - After every saved decision (and "Resolved"), the dashboard re-runs reconcile,
         so the Invoices tab and tiles update at once; if that fails the decision is
         still saved and a warning says the counts update on the next run.
-- [ ] **Review tab, accept/reject.** Accept / Reject / Reassign buttons save
-      through `ReviewDecisions.decide` (`decide` in sqlite_repository.py).
+- [x] **Review tab, accept/reject.** Closed 10 Dec 2026: every review kind has its own
+      guided card that saves through `ReviewDecisions.decide`, so generic Accept /
+      Reject / Reassign buttons aren't needed. The disabled fallback buttons in
+      `_review_actions` (app.py) are reached by no card.
 - [x] **Months guessed from send date** (Dec 2026): the card asks "Which months does
       this invoice cover?" with a checkbox for each of the 4 months up to the send month
       (the guess pre-ticked; several can be ticked). `correct_invoice_months` stores them
       apart from the parsed email (`invoice_month_corrections`, schema v5), so a re-sync
       can't overwrite them; reads return them as the email's months and reconcile spreads
       its invoices over them, oldest first.
-- [ ] **Months deduced from the subject** (rule 3b) are still used without asking.
-- [ ] **TODO: invoices shown as due for months before a student joined** (found Dec
-      2026). The Invoices tab lists overdue invoices for months before a new student
+- [x] **Months deduced from the subject** (rule 3b, 10 Dec 2026): an email whose
+      invoices name no month, counted for the months in its subject or the other
+      invoices' names, gets a "Months taken from the email" card with those months
+      pre-ticked ([REVIEW_QUEUE.md](REVIEW_QUEUE.md) section 12). It still counts
+      meanwhile. Asked once per email, also for emails read before; never for one
+      already answered.
+- [x] **Invoices shown as due for months before a student joined** (found Dec 2026;
+      fixed 10 Dec 2026 for months from September 2026 by "invoices only for months
+      with a lesson", section 9: a student with no lessons yet expects no invoice. Only
+      a month with no lessons at all in the calendar still falls back to the schedule). The Invoices tab lists overdue invoices for months before a new student
       became a client, because "Date Started" is blank for every student and an Active
       student is then expected for every due date in the look-back window.
       - Workaround now: fill in the student's "Date Started", in TutorBird and in the
@@ -510,7 +524,8 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       by email, so the "invoice not sent" checks apply to them as to everyone. Only
       their payments differ: listed in `config/payment_method.yaml` and marked **Paid**
       from the Review queue ([PAYMENTS.md](PAYMENTS.md) sections 7 and 8).
-- [ ] **Several due dates in one billing month** (weekly, every n weeks). Today one
+- [ ] ~~**Several due dates in one billing month**~~ **Not needed now** (decided 10 Dec
+      2026; the code stays commented out until it is). (Weekly, every n weeks.) Today one
       invoice per student per month covers all of them, so a missing second invoice
       isn't flagged. Match the k-th due date to the k-th attachment: code and tests are
       commented out (search `SEVERAL-DUE-DATES`).
@@ -520,7 +535,9 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       calendar: taught, or `(Absent)` unless attendance says "Absent, notice given". A month with no lessons at all in the calendar
       falls back to the schedule, so a failed calendar sync never hides a missing
       invoice. This covers most breaks: a month with no lessons expects no invoice.
-- [ ] **TODO: students on vacation** (requested Dec 2026). A student taking a break
+- [ ] ~~**TODO: students on vacation**~~ **Not needed now** (decided 10 Dec 2026: the
+      "invoices only for months with a lesson" rule above covers the usual breaks).
+      (Requested Dec 2026.) A student taking a break
       (e.g. a summer or holiday pause) gets no invoice for those months, but the
       tracker still expects one, so it shows them as overdue and would remind about
       them. Add a way to mark a pause, from a start date to an end date, and skip any

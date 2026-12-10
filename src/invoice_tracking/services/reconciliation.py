@@ -67,23 +67,13 @@ For each family (household) F, over the lookback window:
    for the remaining students, ``expected`` = how many, status as in step 4. Extra
    invoices never carry over to a month they don't name.
 
-   TODO(task: reconciliation/dashboard): confirm deduced months with the manager.
-   In 3b and 3c the months are *deduced*: from the subject or other filenames (3b),
-   or from the send date (3c), not from the invoice's own filename. **3c is done**
-   (Dec 2026): the sync creates a "months guessed" review item and the manager ticks
-   the months on the dashboard (``correct_invoice_months``). 3b still has no review
-   item. The original plan, for 3b:
-   - Review item asking: "This email to <family> had N invoices without a
-     month. We counted them as: August 2, September 1. Is that right?" Show the
-     subject and the attachment filenames, not the PDFs.
-   - Correct -> record it, and stop asking about this email.
-   - Wrong -> let the manager enter the real count per month. Save it as a manual
-     correction on the email's ``InvoiceSentEvent`` (move those invoices into
-     ``unnamed_by_month``, source ``MANUAL_REVIEW``), so the next sync can't overwrite
-     it. Then re-run reconcile so ``invoice_findings`` and ``invoice_email_checks``
-     reflect the corrected counts.
-   - While a question is unanswered, keep using the deduced months so reminders
-     still go out, but mark those findings "months unconfirmed" on the dashboard.
+   **Deduced months are confirmed with the manager** (3c Dec 2026, 3b 10 Dec 2026). In
+   3b and 3c the months come from the subject or other filenames (3b), or the send
+   date (3c), not from the invoice's own filename. The sync adds a months question per
+   such email ("Months taken from the email" / "Months guessed from send date"); the
+   manager's ticked months replace the deduced ones (``correct_invoice_months``). Until
+   answered, the deduced months are used, so reminders still go out, and the dashboard
+   marks the affected cells "months unconfirmed".
 4. Status when counting: found >= expected -> ``SENT_ON_TIME`` if the first event is
    on or before ``d``, else ``SENT_LATE``; found < expected -> ``OVERDUE`` once
    ``today >= d + reminder_delay_days``, else ``DUE``.
