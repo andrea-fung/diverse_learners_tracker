@@ -19,7 +19,11 @@ from invoice_tracking.domain.models import (
 )
 from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
 from invoice_tracking.services.reconciliation import ReconciliationService
-from invoice_tracking.services.review import mark_cash_paid, undo_cash_paid
+from invoice_tracking.services.review import (
+    dismiss_cash_payment,
+    mark_cash_paid,
+    undo_cash_paid,
+)
 from invoice_tracking.settings import ConfigError, Settings, load_cash_families, load_config
 from tests.fakes import FakeClock, InMemoryRepository
 from tests.services.test_family_pay import _invoice, _paid
@@ -149,11 +153,79 @@ def test_paid_closes_the_card_and_undo_brings_it_back(reconcile: Callable[..., o
     assert repo.list_cash_payments() == []
 
 
-def test_cards_close_when_the_family_leaves_the_list(reconcile: Callable[..., object]) -> None:
+def test_unanswered_cards_stay_when_the_family_leaves_the_list(
+    reconcile: Callable[..., object],
+) -> None:
+    """Those months were sent while the family paid by cash or cheque: closing the
+    cards would leave a month paid in cash showing unpaid with no way to mark it. The
+    family's later months get no card."""
     repo = _repo()
     reconcile(repo)
     reconcile(repo, ())
-    assert _cards(repo) == {}
+    assert set(_cards(repo)) == {("fam-cash", "2026-09"), ("fam-cash", "2026-10")}
+    repo.upsert_student_invoices_sent([_sent("s1", NOV, date(2026, 12, 1))])
+    reconcile(repo, ())
+    assert set(_cards(repo)) == {("fam-cash", "2026-09"), ("fam-cash", "2026-10")}
+
+
+def test_a_former_family_card_closes_when_paid_by_e_transfer(
+    reconcile: Callable[..., object],
+) -> None:
+    repo = _repo()
+    reconcile(repo)
+    repo.upsert_invoices([_invoice("i-sep", SEP, 10000, family="fam-cash")])
+    repo.upsert_family_payments([_paid("p-sep", date(2026, 12, 3), 10000, family="fam-cash")])
+    reconcile(repo, ())
+    assert set(_cards(repo)) == {("fam-cash", "2026-10")}
+
+
+def test_not_paid_by_cash_closes_a_former_family_card_for_good(
+    reconcile: Callable[..., object],
+) -> None:
+    repo = _repo()
+    reconcile(repo)
+    reconcile(repo, ())
+    ref = review_ref_cash_payment("fam-cash", OCT)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    dismiss_cash_payment(repo, review_id=review_id)
+    reconcile(repo, ())
+    assert set(_cards(repo)) == {("fam-cash", "2026-09")}
+    assert repo.review_items[review_id].decision is ReviewDecision.REJECTED
+    assert repo.list_cash_payments() == []
+
+
+def test_undo_brings_back_a_former_family_card(reconcile: Callable[..., object]) -> None:
+    repo = _repo()
+    reconcile(repo)
+    ref = review_ref_cash_payment("fam-cash", OCT)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    mark_cash_paid(
+        repo,
+        review_id=review_id,
+        household_id="fam-cash",
+        billing_month=OCT,
+        marked_on=date(2026, 12, 8),
+    )
+    reconcile(repo, ())
+    undo_cash_paid(repo, household_id="fam-cash", billing_month=OCT)
+    reconcile(repo, ())
+    assert set(_cards(repo)) == {("fam-cash", "2026-09"), ("fam-cash", "2026-10")}
+
+
+def test_cards_of_a_merged_household_id_move_to_the_new_id(
+    reconcile: Callable[..., object],
+) -> None:
+    """A sibling with a smaller family ID joins (same family email): the household's ID
+    changes, its old cards close and the new ID gets them; none are kept as "former"."""
+    repo = _repo()
+    reconcile(repo)
+    joined = [
+        _student("s1", "fam-cash").model_copy(update={"family_email": "p@example.com"}),
+        _student("s0", "fam-a").model_copy(update={"family_email": "p@example.com"}),
+    ]
+    repo.upsert_students(joined)
+    reconcile(repo)
+    assert set(_cards(repo)) == {("fam-a", "2026-09"), ("fam-a", "2026-10")}
 
 
 def test_a_month_paid_by_e_transfer_needs_no_card(reconcile: Callable[..., object]) -> None:

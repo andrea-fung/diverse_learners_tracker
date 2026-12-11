@@ -110,6 +110,15 @@ def test_last_sync_round_trip(sqlite: SqliteRepository) -> None:
     assert sqlite.get_last_sync_at() == when
 
 
+def test_reminder_check_day_is_kept_apart_for_dry_and_live_runs(sqlite: SqliteRepository) -> None:
+    assert sqlite.get_reminder_check_on(dry_run=False) is None
+    sqlite.set_reminder_check_on(date(2026, 12, 8), dry_run=True)
+    assert sqlite.get_reminder_check_on(dry_run=True) == date(2026, 12, 8)
+    assert sqlite.get_reminder_check_on(dry_run=False) is None
+    sqlite.set_reminder_check_on(date(2027, 1, 8), dry_run=True)
+    assert sqlite.get_reminder_check_on(dry_run=True) == date(2027, 1, 8)
+
+
 def test_last_sync_requires_timezone(sqlite: SqliteRepository) -> None:
     with pytest.raises(ValueError, match="timezone"):
         sqlite.set_last_sync_at(datetime(2026, 11, 12))
@@ -772,6 +781,5 @@ def test_cash_payments_mark_replace_and_undo(sqlite: SqliteRepository) -> None:
     sqlite.unmark_cash_payment("fam-a", oct1)
     assert sqlite.list_cash_payments() == []
     (item,) = sqlite.list_review_items(None)
-    assert item.decision is ReviewDecision.SUPERSEDED
-    sqlite.add_review_items([item.model_copy(update={"decision": ReviewDecision.PENDING})])
-    assert [i.review_id for i in sqlite.list_review_items()] == [review_id]  # reopened
+    assert (item.decision, item.decided_target_id) == (ReviewDecision.PENDING, None)
+    assert [i.review_id for i in sqlite.list_review_items()] == [review_id]  # back in the queue

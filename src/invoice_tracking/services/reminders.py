@@ -122,6 +122,24 @@ def _next_round(
     return None
 
 
+def reminder_check_due(today: date, day_of_month: int | None, last_done_on: date | None) -> bool:
+    """Whether ``invoice-tracking run`` checks for reminders today: on or after this
+    month's ``day_of_month``, unless that was already done this month. ``None``: always."""
+    if day_of_month is None:
+        return True
+    if today.day < day_of_month:
+        return False
+    return last_done_on is None or last_done_on < today.replace(day=day_of_month)
+
+
+def next_reminder_check(today: date, day_of_month: int) -> date:
+    """The next monthly reminder day after ``today`` (for messages)."""
+    if today.day < day_of_month:
+        return today.replace(day=day_of_month)
+    year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    return date(year, month, day_of_month)
+
+
 class ReminderDispatcher:
     """Applies dedupe + dry-run, sends through the injected sender, logs every attempt.
 

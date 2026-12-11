@@ -923,7 +923,13 @@ class ReconciliationService:
         """ "Cash/cheque payment" review items (docs/PAYMENTS.md section 8): one per
         cash/cheque family (``payment_method.yaml``) and invoice month that is sent
         but not paid, from ``dashboard.first_month``. Items no longer needed (marked
-        paid, paid by e-transfer, the family taken off the list) are closed."""
+        paid, paid by e-transfer) are closed.
+
+        A family taken off the list keeps its still-pending items (asked 11 Dec 2026):
+        those months were sent while it paid by cash or cheque, and closing them would
+        leave a month paid in cash showing unpaid with no way to mark it. The dashboard
+        labels them "Former cash/cheque family"; they close when answered or paid by
+        e-transfer. The family's later months get no item."""
         cash = {
             household
             for family_id in self._cash_families
@@ -970,7 +976,9 @@ class ReconciliationService:
         self._repo.supersede_review_items(
             item.review_id
             for item in self._repo.list_review_items()  # pending only
-            if item.source.source_id.startswith("cash_payment:") and item.source not in keep
+            if item.source.source_id.startswith("cash_payment:")
+            and item.source not in keep
+            and not _former_cash_month(item, index, cash, settled)
         )
 
     def _staff_balances(self, today: date) -> list[StaffBalance]:
@@ -1027,6 +1035,28 @@ class ReconciliationService:
         due = expected(family_due_dates(members, self._schedules, first, end))
         grouped = due_by_billing_month(due, self._rules.invoices.billing_month)
         return {m: grouped[m] for m in months if m in grouped}
+
+
+def cash_item_month(item: ReviewItem) -> tuple[str, date]:
+    """(household, invoice month) of a "Cash/cheque payment" item, from its ID
+    (``review_ref_cash_payment``)."""
+    _, household, month = item.source.source_id.rsplit(":", 2)
+    return household, date.fromisoformat(f"{month}-01")
+
+
+def _former_cash_month(
+    item: ReviewItem, index: HouseholdIndex, cash: set[str], settled: set[tuple[str, date]]
+) -> bool:
+    """A pending "Cash/cheque payment" item of a family no longer on the cash/cheque
+    list, for a month not yet paid: it stays open (``_cash_payment_reviews``). Not one
+    whose household ID is no longer a household's (merged into another, e.g. a sibling
+    with a smaller family ID joined): that household's own items replace it."""
+    household, month = cash_item_month(item)
+    return (
+        household not in cash
+        and index.household_for_family(household) == household
+        and (household, month) not in settled
+    )
 
 
 def _month_start(month: date, shift: int) -> date:

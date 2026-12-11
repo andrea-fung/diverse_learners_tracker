@@ -1,6 +1,8 @@
 # Staff roster. FICTIONAL EXAMPLE.
 # Copy to config/staff.yaml (gitignored) and fill in real staff.
 # TutorBird has no staff export or Zapier trigger, so this file is the roster.
+# It can also be edited in the dashboard's Operations tab, which rewrites it with
+# this header (comments of your own aren't kept; the old copy goes to config/backup/).
 #
 # Lessons come from the TutorBird calendar, titled
 # "Student Name (Lesson with Staff Name)": the staff name decides who taught it
@@ -18,6 +20,9 @@
 #   payee_names   other names the bank's e-transfer confirmation may use for them (e.g.
 #                 a legal name); optional. Their name always counts. Aliases don't
 #                 count for payments (too loose for money)
+#   has_left      true once they no longer work here; optional. They stay in this
+#                 file so their past lessons and payments still match them: never
+#                 delete a staff member (docs/OPERATIONS_TAB.md section 3.3)
 #
 # Wages stay in this file only (it's never committed or synced).
 

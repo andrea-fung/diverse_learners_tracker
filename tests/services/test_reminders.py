@@ -25,6 +25,8 @@ from invoice_tracking.services.reconciliation import ReconciliationReport
 from invoice_tracking.services.reminders import (
     RefusingSender,
     ReminderDispatcher,
+    next_reminder_check,
+    reminder_check_due,
     requests_from_findings,
 )
 from tests.fakes import FakeClock, FakeEmailSender, InMemoryRepository
@@ -282,3 +284,34 @@ def test_repeats_need_the_log_and_today() -> None:
         requests_from_findings(
             report, re_remind_after_days=0, sent=InMemoryRepository(), today=NOV1
         )
+
+
+# ---- the monthly reminder check (invoices.reminder_day_of_month)
+
+
+@pytest.mark.parametrize(
+    ("today", "last_done_on", "due"),
+    [
+        (date(2026, 12, 7), None, False),  # before the day
+        (date(2026, 12, 8), None, True),  # the day
+        (date(2026, 12, 11), None, True),  # the Mac was off on the 8th: first run after
+        (date(2026, 12, 9), date(2026, 12, 8), False),  # already done this month
+        (date(2026, 12, 8), date(2026, 11, 8), True),  # done last month only
+        (date(2026, 12, 9), date(2026, 12, 3), True),  # a check before the day doesn't count
+        (date(2027, 1, 8), date(2026, 12, 8), True),  # a new year
+    ],
+)
+def test_reminder_check_due_once_a_month_from_the_day(
+    today: date, last_done_on: date | None, due: bool
+) -> None:
+    assert reminder_check_due(today, 8, last_done_on) is due
+
+
+def test_reminder_check_without_a_day_is_every_run() -> None:
+    assert reminder_check_due(date(2026, 12, 2), None, date(2026, 12, 2))
+
+
+def test_next_reminder_check() -> None:
+    assert next_reminder_check(date(2026, 12, 3), 8) == date(2026, 12, 8)
+    assert next_reminder_check(date(2026, 12, 8), 8) == date(2027, 1, 8)
+    assert next_reminder_check(date(2026, 11, 20), 8) == date(2026, 12, 8)

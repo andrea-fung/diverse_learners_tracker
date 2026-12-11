@@ -534,7 +534,7 @@ def test_staff_matrix_keeps_only_the_latest_weeks() -> None:
 # ---- Cash/cheque families (docs/PAYMENTS.md section 8)
 
 
-def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
+def test_cash_payment_card_and_marked_paid(store: InMemoryRepository) -> None:
     from invoice_tracking.domain.models import CashPayment
     from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
     from invoice_tracking.services.review import mark_cash_paid
@@ -561,7 +561,6 @@ def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
     assert card.emails == ()
     rows = dict(data.invoice_matrix.rows)
     assert rows["Jordan Sample (cash/cheque)"][0] is MatrixCell.INVOICED
-    assert data.cash_paid == ()
 
     mark_cash_paid(
         store,
@@ -573,12 +572,6 @@ def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
     data = load_dashboard_data(store, cash_families=("fam-b",))
     assert review_id not in {r.review_id for r in data.review}
     assert dict(data.invoice_matrix.rows)["Jordan Sample (cash/cheque)"][0] is MatrixCell.PAID
-    (paid,) = data.cash_paid
-    assert (paid.family, paid.billing_month, paid.marked_on) == (
-        "Sam Sample",
-        sep,
-        date(2026, 10, 9),
-    )
     assert store.list_cash_payments() == [
         CashPayment(
             household_id="fam-b",
@@ -586,6 +579,25 @@ def test_cash_payment_card_and_paid_by_hand(store: InMemoryRepository) -> None:
             marked_on=date(2026, 10, 9),
         )
     ]
+
+
+def test_cash_card_of_a_family_off_the_list_is_a_former_family_card(
+    store: InMemoryRepository,
+) -> None:
+    from invoice_tracking.dashboard.view_model import FORMER_CASH_PAYMENT_KIND
+    from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
+
+    sep = date(2026, 9, 1)
+    ref = review_ref_cash_payment("fam-b", sep)
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    store.add_review_items(
+        [ReviewItem(review_id=review_id, source=ref, match=_match("fam-b", CASH_PAYMENT, "x"))]
+    )
+    data = load_dashboard_data(store, cash_families=())
+    (card,) = [r for r in data.review if r.review_id == review_id]
+    assert card.kind == FORMER_CASH_PAYMENT_KIND
+    assert (card.proposed, card.invoice_month) == ("Sam Sample", sep)
+    assert "Jordan Sample" in dict(data.invoice_matrix.rows)  # no "(cash/cheque)" mark
 
 
 # ---- Months taken from the email (rule 3b) and mistyped family emails
@@ -701,3 +713,43 @@ def test_email_typo_card_lists_both_addresses_with_their_families(
         (a, "Pat Example"),
         (b, "Sam Sample"),
     ]
+
+
+def test_family_choices_for_the_add_family_box() -> None:
+    """Each family once, labelled "Parent (Students)", by household ID; listed and
+    inactive families left out (docs/OPERATIONS_TAB.md section 4.2)."""
+    from invoice_tracking.dashboard.view_model import family_choices, family_labels
+
+    students = [
+        _student("s1", "Alex Example", "Pat Example"),
+        _student("s2", "Jamie Example", None),
+        _student("s3", "Jordan Sample", "Sam Sample", "fam-b"),
+        _student("s4", "Lou Gone", "Kim Gone", "fam-c").model_copy(update={"active": False}),
+    ]
+    assert family_labels(students) == {
+        "fam-a": "Pat Example (Alex Example, Jamie Example)",
+        "fam-b": "Sam Sample (Jordan Sample)",
+        "fam-c": "Kim Gone (Lou Gone)",
+    }
+    choices = family_choices(students)
+    assert [(c.household_id, c.label) for c in choices] == [
+        ("fam-a", "Pat Example (Alex Example, Jamie Example)"),
+        ("fam-b", "Sam Sample (Jordan Sample)"),
+    ]
+    assert [c.household_id for c in family_choices(students, exclude={"fam-a"})] == ["fam-b"]
+    # typing part of a parent's or a student's name finds the family (contains search)
+    assert [c.household_id for c in choices if "jordan" in c.label.casefold()] == ["fam-b"]
+
+
+def test_invoice_matrix_counts_its_todo_cells() -> None:
+    from invoice_tracking.dashboard.view_model import InvoiceMatrix
+
+    matrix = InvoiceMatrix(
+        months=(date(2026, 10, 1), date(2026, 11, 1)),
+        rows=(
+            ("Alex", (MatrixCell.TODO, MatrixCell.PAID)),
+            ("Jordan", (None, MatrixCell.TODO)),
+            ("Kim", (MatrixCell.INVOICED, None)),
+        ),
+    )
+    assert matrix.todo == 2

@@ -1,6 +1,6 @@
 # 0011. Build the tracker as a local Streamlit dashboard
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by 0019 and 0020, 11 Dec 2026: the Operations tab also writes `staff.yaml`, `payment_method.yaml` and unsent notes)
 - **Date:** 2026-11-12
 
 ## Context

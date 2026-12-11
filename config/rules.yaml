@@ -22,6 +22,13 @@ invoices:
   # Send another reminder for the same missed invoice after this many days.
   # null = remind once only.
   re_remind_after_days: null
+  # Reminder emails go out once a month, on this day of the month (1-28; decided
+  # 11 Dec 2026). `invoice-tracking run` still syncs and reconciles every day, but only
+  # checks for reminders on this day, or on the first run after it if the Mac was off
+  # or asleep, once per month. 8 = the day invoices due on the 1st become overdue
+  # (reminder_delay_days: 7). null = check on every run.
+  # `invoice-tracking remind` checks right away, whatever the day.
+  reminder_day_of_month: 8
   # From this billing month on, a student is only expected to get an invoice for a
   # month they had a billable lesson in the synced calendar (requested Dec 2026): any
   # lesson, or an (Absent) one unless TutorBird's attendance says "Absent, notice
@@ -63,6 +70,6 @@ dashboard:
   # ignored). The tracker's first due date (1 Sep) bills August, which it can't check
   # against TutorBird's invoices (they start in September). null = show every month.
   first_month: 2026-09-01
-  # The Staff payments matrix shows the latest this-many weeks (Monday to Sunday).
+  # The Staff pay matrix shows the latest this-many weeks (Monday to Sunday).
   # A staff member with no lessons in them has no row.
   staff_weeks: 12

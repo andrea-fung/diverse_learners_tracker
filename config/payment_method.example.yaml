@@ -1,6 +1,8 @@
 # Families who pay by cash or cheque. FICTIONAL EXAMPLE.
 # Copy to config/payment_method.yaml (gitignored) and list the real families.
 # Everyone not listed here pays by e-transfer (docs/PAYMENTS.md section 7).
+# It can also be edited in the dashboard's Operations tab, which rewrites it with
+# this header (comments of your own aren't kept; the old copy goes to config/backup/).
 #
 # For each family:
 #   family_id   the TutorBird family ID (starts with "fml_"). The tracker uses this.

@@ -56,6 +56,7 @@ from invoice_tracking.domain.models import (
     StaffWeek,
     Student,
     StudentInvoiceSent,
+    UnsentNote,
 )
 from invoice_tracking.ports.repository import (
     UpsertResult,
@@ -77,6 +78,7 @@ from invoice_tracking.ports.repository import (
 
 _LAST_SYNC_KEY = "last_sync_at"
 _PAYMENTS_SYNC_KEY = "payments_synced_at"
+_REMINDER_CHECK_KEYS = {False: "reminder_check_on", True: "reminder_check_dry_run_on"}
 
 Row = dict[str, Any]
 E = TypeVar("E", StudentInvoiceSent, InvoiceSentEvent, StaffPayment, FamilyPayment)
@@ -869,12 +871,11 @@ class SqliteRepository:
             )
             conn.execute(
                 text(
-                    "UPDATE review_items SET decision = :superseded, decided_at = :at "
-                    "WHERE review_id = :id"
+                    "UPDATE review_items SET decision = :pending, decided_target_id = NULL, "
+                    "decided_at = NULL WHERE review_id = :id"
                 ),
                 {
-                    "superseded": ReviewDecision.SUPERSEDED.value,
-                    "at": _now(),
+                    "pending": ReviewDecision.PENDING.value,
                     "id": f"{ref.source.value}:{ref.source_id}",
                 },
             )
@@ -895,6 +896,46 @@ class SqliteRepository:
                 marked_on=date.fromisoformat(r["marked_on"]),
             )
             for r in self._rows("SELECT * FROM cash_payments ORDER BY household_id, billing_month")
+        ]
+
+    # ---- notes for the developer (docs/OPERATIONS_TAB.md section 5.4) ------------
+    def add_unsent_note(self, note: UnsentNote) -> None:
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO unsent_notes (note_id, written_at, text, last_error) "
+                    "VALUES (:i, :w, :t, :e) ON CONFLICT(note_id) DO UPDATE SET "
+                    "written_at = excluded.written_at, text = excluded.text, "
+                    "last_error = excluded.last_error"
+                ),
+                {
+                    "i": note.note_id,
+                    "w": _utc(note.written_at),
+                    "t": note.text,
+                    "e": note.last_error,
+                },
+            )
+
+    def note_failed(self, note_id: str, error: str) -> None:
+        with self._engine.begin() as conn:
+            conn.execute(
+                text("UPDATE unsent_notes SET last_error = :e WHERE note_id = :i"),
+                {"e": error, "i": note_id},
+            )
+
+    def delete_unsent_note(self, note_id: str) -> None:
+        with self._engine.begin() as conn:
+            conn.execute(text("DELETE FROM unsent_notes WHERE note_id = :i"), {"i": note_id})
+
+    def list_unsent_notes(self) -> Sequence[UnsentNote]:
+        return [
+            UnsentNote(
+                note_id=r["note_id"],
+                written_at=datetime.fromisoformat(r["written_at"]),
+                text=r["text"],
+                last_error=r["last_error"],
+            )
+            for r in self._rows("SELECT * FROM unsent_notes ORDER BY written_at, note_id")
         ]
 
     def list_resolved_email_checks(self) -> set[str]:
@@ -955,6 +996,30 @@ class SqliteRepository:
 
     def set_payments_synced_at(self, when: datetime) -> None:
         self._set_time(_PAYMENTS_SYNC_KEY, when)
+
+    def get_reminder_check_on(self, *, dry_run: bool) -> date | None:
+        value = self._get_meta(_REMINDER_CHECK_KEYS[dry_run])
+        return date.fromisoformat(value) if value else None
+
+    def set_reminder_check_on(self, when: date, *, dry_run: bool) -> None:
+        self._set_meta(_REMINDER_CHECK_KEYS[dry_run], when.isoformat())
+
+    def _get_meta(self, key: str) -> str | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT value FROM schema_meta WHERE key = :k"), {"k": key}
+            ).first()
+        return str(row[0]) if row else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta (key, value) VALUES (:k, :v) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                ),
+                {"k": key, "v": value},
+            )
 
     def _get_time(self, key: str) -> datetime | None:
         with self._engine.connect() as conn:

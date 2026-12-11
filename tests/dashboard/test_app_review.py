@@ -133,9 +133,9 @@ def _decisions(repo: SqliteRepository) -> dict[str, tuple[ReviewDecision, str | 
 def test_recipient_not_on_file_three_steps(repo: SqliteRepository) -> None:
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
-    assert not at.selectbox  # no drop-down until "Yes"
+    assert not at.tabs[0].selectbox  # no drop-down until "Yes"
     at.button(key="flow-email-yes").click().run()  # 1. it's an invoice
-    assert not at.selectbox  # no student drop-down: straight to question 2
+    assert not at.tabs[0].selectbox  # no student drop-down: straight to question 2
     at.button(key="flow-email-addr-yes").click().run()  # 2. the address is right
     at.selectbox(key="flow-email-parent").set_value("fam-a").run()  # 3. parent
     at.button(key="flow-email-confirm").click().run()
@@ -807,3 +807,46 @@ def test_email_typo_card_not_a_typo(repo: SqliteRepository) -> None:
     at.button(key=f"flow-{review_id}-dismiss").click().run()
     assert not at.exception
     assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)
+
+
+def _former_cash_card(repo: SqliteRepository) -> str:
+    """A "Cash/cheque payment" item for fam-b, which isn't on the cash/cheque list (the
+    test config has no payment_method.yaml): it was taken off after the item was made."""
+    from invoice_tracking.ports.repository import CASH_PAYMENT, review_ref_cash_payment
+
+    ref = review_ref_cash_payment("fam-b", date(2026, 9, 1))
+    review_id = f"{ref.source.value}:{ref.source_id}"
+    match = ParsedMatch(
+        target_id="fam-b",
+        score=0.0,
+        confidence=Confidence.LOW,
+        source_text="Jordan Sample",
+        rule_id=CASH_PAYMENT,
+    )
+    repo.add_review_items([ReviewItem(review_id=review_id, source=ref, match=match)])
+    return review_id
+
+
+def test_former_cash_family_card_not_paid_by_cash(repo: SqliteRepository) -> None:
+    review_id = _former_cash_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    card = " ".join(m.value for m in at.markdown)
+    assert "Former cash/cheque family" in card
+    assert "Sam Sample" in card
+    assert "September 2026" in card
+    at.button(key=f"flow-{review_id}-dismiss").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.REJECTED, None)
+    assert repo.list_cash_payments() == []
+
+
+def test_former_cash_family_card_paid(repo: SqliteRepository) -> None:
+    review_id = _former_cash_card(repo)
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key=f"flow-{review_id}-paid").click().run()
+    assert not at.exception
+    assert _decisions(repo)[review_id] == (ReviewDecision.ACCEPTED, "fam-b")
+    assert [(p.household_id, p.billing_month) for p in repo.list_cash_payments()] == [
+        ("fam-b", date(2026, 9, 1))
+    ]

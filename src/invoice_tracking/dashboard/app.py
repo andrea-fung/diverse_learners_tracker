@@ -1,8 +1,9 @@
 """Streamlit tracker dashboard. Run with ``invoice-tracking dashboard`` (or ``make dashboard``).
 
-Local only (http://localhost:8501). Reads the store through ``view_model``. Its only
-write is a review decision. Every 60 s it checks ``last_sync_at`` and reruns the page
-when new data has arrived.
+Local only (http://localhost:8501). Reads the store through ``view_model``. It writes
+review decisions, and from the Operations tab (``operations``) ``staff.yaml``,
+``payment_method.yaml`` and notes waiting to be sent to the developer. Every 60 s it
+checks ``last_sync_at`` and reruns the page when new data has arrived.
 
 It shows the data saved by the last ``sync`` / ``reconcile``. Only when there is no
 database yet does it show fictional placeholder data, with a banner.
@@ -19,9 +20,11 @@ from typing import Any
 
 import streamlit as st
 
+from invoice_tracking.dashboard.operations import show_operations
 from invoice_tracking.dashboard.view_model import (
     CASH_PAYMENT_KIND,
     EMAIL_TYPO_KIND,
+    FORMER_CASH_PAYMENT_KIND,
     LESSON_KIND,
     MONTHS_FROM_EMAIL_KIND,
     PARENT_NAME_KIND,
@@ -45,6 +48,7 @@ from invoice_tracking.services.reconciliation import ReconciliationService
 from invoice_tracking.services.review import (
     LinkedStudent,
     add_parent_name,
+    dismiss_cash_payment,
     dismiss_email_typo,
     dismiss_parent_name,
     mark_cash_paid,
@@ -58,7 +62,6 @@ from invoice_tracking.services.review import (
     resolve_staff_payment,
     resolve_unknown_recipient,
     resolve_which_student,
-    undo_cash_paid,
 )
 from invoice_tracking.settings import (
     get_settings,
@@ -158,19 +161,61 @@ _KIND_ACCENT = {
     PAYER_SEVERAL_KIND: ("payers", PALETTE["coral"]),
     PARENT_NAME_KIND: ("parentname", PALETTE["amber"]),
     CASH_PAYMENT_KIND: ("cash", PALETTE["teal"]),
+    FORMER_CASH_PAYMENT_KIND: ("formercash", PALETTE["amber"]),
 }
 
 #: Summary tiles: (key, label, accent).
 _TILES = (
-    ("overdue", "Invoices overdue", PALETTE["coral"]),
-    ("staff", "Staff pay owed", PALETTE["amber"]),
+    ("todo", "Invoices to send", PALETTE["coral"]),
     ("review", "Awaiting review", PALETTE["violet"]),
+)
+#: The tabs, in order, each in its own coloured box.
+TAB_NAMES = ("Review queue", "Invoices", "Staff pay", "Operations")
+_TAB_COLOURS = (PALETTE["violet"], PALETTE["coral"], PALETTE["teal"], PALETTE["amber"])
+
+
+#: Review queue cards are white, with their own dark text and light buttons and fields,
+#: so they read the same whether the Mac is in light or dark mode.
+_CARDS = ('[class*="st-key-rv-"]', '[class*="st-key-short-"]')
+_WHITE_CARDS = "\n".join(
+    (
+        ", ".join(_CARDS) + " { background: #fff !important; color: #262730;"
+        " border-color: rgba(49,51,63,.18) !important; }",
+        ", ".join(
+            f"{c} {t}"
+            for c in _CARDS
+            for t in (
+                '[data-testid="stMarkdownContainer"]',
+                '[data-testid="stWidgetLabel"]',
+                "label",
+            )
+        )
+        + " { color: #262730 !important; }",
+        ", ".join(f"{c} button" for c in _CARDS)
+        + " { background: #fff !important; color: #262730 !important;"
+        " border-color: rgba(49,51,63,.25) !important; }",
+        ", ".join(f"{c} button:hover" for c in _CARDS) + " { border-color: #262730 !important; }",
+        ", ".join(
+            f"{c} {t}"
+            for c in _CARDS
+            for t in (
+                '[data-baseweb="select"] > div',
+                '[data-baseweb="input"]',
+                "input",
+                "textarea",
+            )
+        )
+        + " { background: #fff !important; color: #262730 !important;"
+        " -webkit-text-fill-color: #262730; }",
+        ", ".join(f"{c} svg" for c in _CARDS) + " { color: #262730; }",
+    )
 )
 
 
 def _theme_css() -> str:
-    """Page-wide styling: a faint two-colour wash, the gradient title, accent-topped
-    tiles, colour-striped review cards, and softer tabs, tables and chips."""
+    """Page-wide styling: a faint two-colour wash, the title in a gradient banner,
+    accent-topped tiles, tabs as coloured boxes, each tab's page tinted in its colour,
+    colour-striped review cards, and softer tables and chips."""
     p = PALETTE
     kinds = "".join(
         f'[class*="st-key-rv-{slug}-"] {{ border-left: 5px solid {colour} !important; }}'
@@ -179,6 +224,20 @@ def _theme_css() -> str:
     tiles = "".join(
         f".st-key-tile-{key} {{ border-top: 4px solid {colour} !important; }}"
         for key, _, colour in _TILES
+    )
+    tabs = "".join(
+        f'[data-testid="stTab"]:nth-child({n}) {{ color: {colour}; border-color: {colour}; '
+        f"background: {colour}1f; }}"
+        f'[data-testid="stTab"]:nth-child({n})[aria-selected="true"] '
+        f"{{ background: {colour}; color: #fff; }}"
+        for n, colour in enumerate(_TAB_COLOURS, start=1)
+    )
+    # Each tab's page is tinted with its tab's colour.
+    # "nth-child(n of ...)" counts only the panels, not the tab bar before them.
+    panels = "".join(
+        f'[data-testid="stTabPanel"]:nth-child({n} of [data-testid="stTabPanel"]) '
+        f"{{ background: {colour}22; }}"
+        for n, colour in enumerate(_TAB_COLOURS, start=1)
     )
     return f"""
 <style>
@@ -189,22 +248,32 @@ def _theme_css() -> str:
     radial-gradient(circle at 100% 100%, {p["teal"]}14 0, transparent 30%);
   background-attachment: fixed;
 }}
-.it-title {{ font-size: 2.2rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.15;
-  background: linear-gradient(90deg, {p["violet"]}, {p["coral"]});
-  -webkit-background-clip: text; background-clip: text; color: transparent; }}
+.it-banner {{ background: linear-gradient(100deg, {p["violet"]}, {p["coral"]});
+  border-radius: 22px; padding: 1.5rem 2rem; margin: 0 0 1.6rem;
+  box-shadow: 0 10px 30px {p["violet"]}33; }}
+.it-title {{ font-size: 3.3rem; font-weight: 800; text-transform: uppercase;
+  letter-spacing: .01em; line-height: 1.05; color: #fff; text-align: center; }}
 .it-section {{ font-weight: 800; font-size: 1.15rem; margin: 1.6rem 0 .2rem; }}
-.it-subtitle {{ opacity: .65; margin: .15rem 0 1.4rem; font-size: .95rem; }}
 [class*="st-key-tile-"] {{ border-radius: 18px !important; padding: .9rem 1.1rem !important;
   background: rgba(128,128,128,.05); }}
 [data-testid="stMetricValue"] {{ font-weight: 800; }}
-[class*="st-key-rv-"] {{ border-radius: 16px !important; background: rgba(128,128,128,.03); }}
+[class*="st-key-tile-"] [data-testid="stMetric"] {{ text-align: center; }}
+[class*="st-key-tile-"] [data-testid="stMetricLabel"],
+[class*="st-key-tile-"] [data-testid="stMetricValue"] {{ display: flex; width: 100%;
+  justify-content: center; }}
+[class*="st-key-rv-"] {{ border-radius: 16px !important; }}
 [class*="st-key-short-"] {{ border-radius: 16px !important;
-  border-left: 5px solid {p["amber"]} !important; background: rgba(128,128,128,.03); }}
-[data-baseweb="tab-highlight"] {{ background-color: {p["violet"]} !important; }}
-button[data-baseweb="tab"][aria-selected="true"] p {{ color: {p["violet"]}; font-weight: 700; }}
+  border-left: 5px solid {p["amber"]} !important; }}
+{_WHITE_CARDS}
+[data-testid="stTab"] {{ text-transform: uppercase; letter-spacing: .06em;
+  border: 2px solid; border-radius: 0; padding: .5rem 1.1rem !important;
+  margin-right: .6rem; }}
+[data-testid="stTab"] p {{ color: inherit !important; font-weight: 800 !important; }}
+[data-testid="stTabPanel"] {{ border-radius: 0; padding: 1.2rem 1.4rem 1.6rem;
+  margin-top: .4rem; }}
 [data-testid="stDataFrame"] {{ border-radius: 14px; overflow: hidden; }}
 .it-chip {{ background: {p["violet"]}14 !important; border-color: {p["violet"]}40 !important; }}
-{kinds}{tiles}
+{kinds}{tiles}{tabs}{panels}
 </style>
 """
 
@@ -240,6 +309,9 @@ _ISSUE_HELP = {
     "Type the name here, or add it in TutorBird.",
     CASH_PAYMENT_KIND: "This family pays by cash or cheque, so the tracker can't see the "
     "payment. Has this invoice been paid? Leave the card until it is.",
+    FORMER_CASH_PAYMENT_KIND: "This family no longer pays by cash or cheque, but this "
+    "invoice was sent while they did. Was it paid by cash or cheque? If they will pay it "
+    "another way (e.g. e-transfer), choose Not paid by cash/cheque.",
 }
 
 
@@ -296,7 +368,7 @@ def _show_emails(item: ReviewRow) -> None:
             + "</div>",
             unsafe_allow_html=True,
         )
-    elif item.kind == CASH_PAYMENT_KIND:
+    elif item.kind in (CASH_PAYMENT_KIND, FORMER_CASH_PAYMENT_KIND):
         rows = (
             ("Family", item.proposed or "?"),
             ("Students", item.source_text),
@@ -369,8 +441,9 @@ def _show_issue(item: ReviewRow) -> None:
 
 
 # --------------------------------------------------------------------------- review actions
-# The dashboard's only writes: review decisions (and the address notes that go with
-# them). The flows are in ``services.review``; this only asks the questions.
+# Review decisions (and the address notes that go with them). The flows are in
+# ``services.review``; this only asks the questions. The Operations tab's writes (config
+# files, notes) are in ``operations``.
 
 
 def _reconcile(repo: SqliteRepository) -> None:
@@ -656,11 +729,16 @@ def _parent_name_missing(item: ReviewRow) -> None:
 
 def _cash_payment(item: ReviewRow) -> None:
     """ "Cash/cheque payment": **Paid** once the money has come. Not paid yet: leave the
-    card; it stays until it is."""
+    card; it stays until it is. "Former cash/cheque family" also has **Not paid by
+    cash/cheque** (the family will pay that month another way)."""
     key = f"flow-{item.review_id}"
     household, month = item.proposed_id, item.invoice_month
+    former = item.kind == FORMER_CASH_PAYMENT_KIND
+    paid_col, other_col = st.columns(2) if former else (st.container(), None)
+    if other_col is not None and other_col.button("Not paid by cash/cheque", key=f"{key}-dismiss"):
+        _save(key, lambda repo: dismiss_cash_payment(repo, review_id=item.review_id))
     if (
-        st.button("Paid", key=f"{key}-paid", type="primary", disabled=household is None)
+        paid_col.button("Paid", key=f"{key}-paid", type="primary", disabled=household is None)
         and household is not None
         and month is not None
     ):
@@ -873,7 +951,7 @@ def _review_actions(item: ReviewRow, data: DashboardData) -> None:
         _which_family(item, data)
     elif item.kind == PARENT_NAME_KIND and not data.is_placeholder:
         _parent_name_missing(item)
-    elif item.kind == CASH_PAYMENT_KIND and not data.is_placeholder:
+    elif item.kind in (CASH_PAYMENT_KIND, FORMER_CASH_PAYMENT_KIND) and not data.is_placeholder:
         _cash_payment(item)
     elif item.kind == EMAIL_TYPO_KIND and not data.is_placeholder:
         _email_typo(item)
@@ -930,36 +1008,6 @@ def _show_short_emails(data: DashboardData) -> None:
                 _save(
                     f"short-{n}",
                     lambda repo, m=message_id: repo.resolve_email_check(m),  # type: ignore[misc]
-                )
-
-
-def _show_cash_paid(data: DashboardData) -> None:
-    """At the bottom of the Review queue: cash/cheque months marked Paid, each with an
-    **Undo** for a mistake (the month goes back to unpaid and its card returns)."""
-    if not data.cash_paid:
-        return
-    st.markdown(
-        '<div class="it-section">Paid by hand</div>'
-        '<div class="it-help">Cash and cheque payments you marked paid. Undo one marked '
-        "by mistake.</div>",
-        unsafe_allow_html=True,
-    )
-    for n, row in enumerate(data.cash_paid):
-        with st.container(border=True, key=f"cashpaid-{n}"):
-            info, action = st.columns([4, 1], vertical_alignment="center")
-            info.markdown(
-                f'<div class="it-issue" style="color:{PALETTE["teal"]}">'
-                f"{escape(row.family)}</div>"
-                f'<div class="it-help">{row.billing_month:%B %Y} invoice · marked paid '
-                f"{row.marked_on:%d %b %Y}</div>",
-                unsafe_allow_html=True,
-            )
-            if action.button("Undo", key=f"cashpaid-undo-{n}"):
-                _save(
-                    f"cashpaid-{n}",
-                    lambda repo, h=row.household_id, m=row.billing_month: undo_cash_paid(  # type: ignore[misc]
-                        repo, household_id=h, billing_month=m
-                    ),
                 )
 
 
@@ -1058,7 +1106,7 @@ def _matrix_html(matrix: InvoiceMatrix) -> str:
 
 
 def _staff_matrix_html(matrix: StaffMatrix) -> str:
-    """The Staff payments matrix as an HTML table: staff down, weeks across. A cell
+    """The Staff pay matrix as an HTML table: staff down, weeks across. A cell
     shows what that week's lessons are worth, green once they're all paid; hovering
     shows the hours and what's unpaid. Every name is escaped."""
     head = "".join(
@@ -1086,7 +1134,7 @@ def _staff_matrix_html(matrix: StaffMatrix) -> str:
 
 
 def _show_staff(matrix: StaffMatrix) -> None:
-    """The Staff payments tab: the weekly matrix (docs/PAYMENTS.md section 5)."""
+    """The Staff pay tab: the weekly matrix (docs/PAYMENTS.md section 5)."""
     if not matrix.rows:
         st.info("No staff lessons yet.")
         return
@@ -1096,9 +1144,7 @@ def _show_staff(matrix: StaffMatrix) -> None:
         + '<div class="it-legend">'
         + f"<span>{swatch.format(MATRIX_COLOURS[MatrixCell.PAID])}Paid: every lesson "
         "that week is paid</span>"
-        + "<span>Uncoloured: not (fully) paid yet; hover for what's unpaid</span>"
-        + "<span>Blank: no lessons that week</span>"
-        + "<span>Amounts: the week's lessons \u00d7 wage</span></div>"
+        + "<span>Uncoloured: not (fully) paid yet; hover for what's unpaid</span></div>"
         + _staff_matrix_html(matrix),
         unsafe_allow_html=True,
     )
@@ -1144,7 +1190,7 @@ def _auto_refresh() -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Invoice & staff payment tracker", page_icon="🧾", layout="wide")
+    st.set_page_config(page_title="Diverse Learners Tracker", page_icon="🧾", layout="wide")
     st.markdown(_theme_css(), unsafe_allow_html=True)
     if warning := st.session_state.pop("reconcile_warning", None):
         st.warning(warning)
@@ -1160,27 +1206,20 @@ def main() -> None:
     _auto_refresh()
 
     s = data.summary
-    synced = (
-        f"Last sync {s.last_sync_at.astimezone():%a %d %b, %H:%M}"
-        if s.last_sync_at
-        else "Never synced"
-    )
     st.markdown(
-        '<div class="it-title">Invoice &amp; staff payment tracker</div>'
-        f'<div class="it-subtitle">{escape(synced)}</div>',
+        '<div class="it-banner"><div class="it-title">Diverse Learners Tracker</div></div>',
         unsafe_allow_html=True,
     )
     values: dict[str, tuple[int | str, str | None]] = {
-        "overdue": (s.invoices_overdue, f"{s.invoices_past_due} past their due date"),
-        "staff": (money(s.staff_owed_cents), f"Unpaid lessons, {s.staff_owed_to} staff"),
+        "todo": (data.invoice_matrix.todo, "Not sent yet: the TODO cells on the Invoices tab"),
         "review": (s.review_pending, None),
     }
-    for col, (key, label, _) in zip(st.columns(3, gap="medium"), _TILES, strict=True):
+    for col, (key, label, _) in zip(st.columns(len(_TILES), gap="medium"), _TILES, strict=True):
         with col, st.container(border=True, key=f"tile-{key}"):
             value, hint = values[key]
             st.metric(label, value, help=hint)
 
-    review_tab, invoices_tab, staff_tab = st.tabs(["Review queue", "Invoices", "Staff payments"])
+    review_tab, invoices_tab, staff_tab, operations_tab = st.tabs(list(TAB_NAMES))
     with review_tab:
         st.markdown(_CARD_CSS, unsafe_allow_html=True)
         if not data.review and not data.short_emails:
@@ -1195,11 +1234,20 @@ def main() -> None:
                     _show_issue(item)
                     _review_actions(item, data)
         _show_short_emails(data)
-        _show_cash_paid(data)
     with invoices_tab:
         _show_invoice_matrix(data.invoice_matrix)
     with staff_tab:
         _show_staff(data.staff)
+    with operations_tab:
+        st.markdown(_CARD_CSS, unsafe_allow_html=True)
+        repo = None if data.is_placeholder else _repository()
+        show_operations(
+            settings=get_settings(),
+            students=repo.list_students() if repo is not None else (),
+            repository=repo,
+            reconcile=_reconcile,
+            select=_select,
+        )
 
 
 if __name__ == "__main__":

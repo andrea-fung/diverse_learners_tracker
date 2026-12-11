@@ -292,9 +292,19 @@ def mark_cash_paid(
 
 
 def undo_cash_paid(repo: ReviewDecisions, *, household_id: str, billing_month: date) -> None:
-    """A month marked **Paid** by mistake (the "Paid by hand" list): the mark is
-    deleted, and the next reconcile puts its "Cash/cheque payment" item back."""
+    """A month marked **Paid** by mistake (no dashboard button; run by the developer): the mark is
+    deleted and its "Cash/cheque payment" item is pending again, also for a family no
+    longer on the cash/cheque list (reconcile keeps it open; it closes if the month has
+    been paid by e-transfer meanwhile)."""
     repo.unmark_cash_payment(household_id, billing_month)
+
+
+def dismiss_cash_payment(repo: ReviewDecisions, *, review_id: str) -> None:
+    """ "Former cash/cheque family" answered **Not paid by cash/cheque**: the family,
+    no longer on the cash/cheque list, will pay that month another way (e.g. by
+    e-transfer, which the tracker sees). The card closes for good; the month shows as
+    paid once the payment is found."""
+    repo.decide(review_id, ReviewDecision.REJECTED)
 
 
 def dismiss_email_typo(repo: ReviewDecisions, *, review_id: str) -> None:

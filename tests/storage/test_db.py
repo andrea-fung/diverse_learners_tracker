@@ -27,6 +27,7 @@ EXPECTED_TABLES = {
     "staff_balances",
     "parent_names",
     "reminder_log",
+    "unsent_notes",
 }
 
 
@@ -92,7 +93,7 @@ def test_version_1_database_is_upgraded_in_place(settings: Settings) -> None:
     from invoice_tracking.storage.db import make_engine
 
     engine = make_engine(settings.db_path)
-    assert init_db(engine) == SCHEMA_VERSION == 18
+    assert init_db(engine) == SCHEMA_VERSION == 19
     columns = {c["name"] for c in inspect(engine).get_columns("review_items")}
     assert "issue_key" in columns
     tables = set(inspect(engine).get_table_names())
@@ -128,3 +129,23 @@ def test_first_v17_cash_payments_table_is_rebuilt(settings: Settings) -> None:
         rows = raw.execute("SELECT * FROM cash_payments").fetchall()
     assert columns == ["household_id", "billing_month", "marked_on"]
     assert rows == [("fam-a", "2026-10-01", "2026-11-02")]
+
+
+def test_v19_adds_unsent_notes_and_keeps_every_row(settings: Settings) -> None:
+    """A v18 database: the upgrade adds the notepad's table and keeps the cash marks."""
+    from invoice_tracking.storage.db import make_engine
+
+    engine = make_engine(settings.db_path)
+    init_db(engine)
+    with sqlite3.connect(settings.db_path) as raw:
+        raw.executescript(
+            """
+            DROP TABLE unsent_notes;
+            INSERT INTO cash_payments VALUES ('fam-a', '2026-10-01', '2026-11-02');
+            UPDATE schema_meta SET value = '18' WHERE key = 'schema_version';
+            """
+        )
+    assert init_db(engine) == SCHEMA_VERSION == 19
+    assert "unsent_notes" in set(inspect(engine).get_table_names())
+    with sqlite3.connect(settings.db_path) as raw:
+        assert raw.execute("SELECT count(*) FROM cash_payments").fetchone() == (1,)

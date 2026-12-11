@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  launchd job: run `invoice-tracking run` (sync -> reconcile -> remind) every 5 days.
+  launchd job: run `invoice-tracking run` (sync -> reconcile -> remind) every day.
   Installed by `make install-schedule`, which replaces {{CLI}}, {{REPO}} and {{LOGS}}
   ({{LOGS}} = ~/Library/Logs/Diverse-learners/Invoice Tracker).
-  StartInterval 432000 s = 5 days. If the Mac is asleep at that moment, launchd
+  StartInterval 86400 s = 1 day (24 hours from the last run). If the Mac is asleep at that moment, launchd
   runs the job when it wakes.
   Calendar access: grant Full Calendar Access to the Python binary in
   {{REPO}}/.venv the first time macOS asks (System Settings -> Privacy & Security -> Calendars).
@@ -28,7 +28,7 @@
     <string>{{REPO}}</string>
 
     <key>StartInterval</key>
-    <integer>432000</integer>
+    <integer>86400</integer>
 
     <key>RunAtLoad</key>
     <false/>

@@ -6,7 +6,7 @@
 ## Context
 
 Every connector's data must land in one place that reconciliation and the dashboard
-read from. Sync runs every 5 days and by hand, overlapping windows are re-read on purpose,
+read from. Sync runs on a schedule (every day since Dec 2026; ADR 0012) and by hand, overlapping windows are re-read on purpose,
 and re-running must never create duplicates. There is one user on one Mac.
 
 ## Decision

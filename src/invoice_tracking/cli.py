@@ -9,11 +9,13 @@ Each stage runs on its own::
     invoice-tracking sync           # pull TutorBird, Gmail and Calendar into the store
     invoice-tracking reconcile      # compute on-time / late / overdue findings
     invoice-tracking remind         # email the manager about overdue items (dry run by default)
-    invoice-tracking run            # sync -> reconcile -> remind (what launchd runs every 5 days)
+    invoice-tracking run            # sync -> reconcile -> remind (what launchd runs every day)
     invoice-tracking dashboard      # open the local tracker dashboard (in the browser)
     invoice-tracking desktop        # the same dashboard in its own window
     invoice-tracking auth gmail     # one-time Gmail login (read + send to yourself)
     invoice-tracking auth test-email  # send one test email to yourself
+    invoice-tracking auth gmail-notes  # once: the developer's sign-in for the notepad
+    invoice-tracking auth test-notes  # send one test note to the developer
     invoice-tracking home show      # where the database, config and secrets live
     invoice-tracking home migrate   # one-time: copy them from the project folder
     invoice-tracking home update-rules  # after a code update: the new default rules
@@ -26,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -138,6 +140,7 @@ def config_check() -> None:
         )
         _check_staff(config)
         _check_cash_families(config)
+        _check_notes(config)
 
     _stage("config-check", body)
 
@@ -167,6 +170,26 @@ def _check_cash_families(config: AppConfig) -> None:
                 err=True,
                 fg=typer.colors.YELLOW,
             )
+
+
+def _check_notes(config: AppConfig) -> None:
+    """Say whether the Operations tab's notepad can send (docs/OPERATIONS_TAB.md
+    section 5). An invalid ``notes.yaml`` fails the check; notes not set up only
+    warns."""
+    from invoice_tracking.connectors.email.oauth import token_account
+    from invoice_tracking.services.notes import notes_problem
+
+    problem = notes_problem(
+        config.developer_email(), token_account(config.settings.gmail_notes_token)
+    )
+    if problem is None:
+        typer.echo("  Notes for the developer: set up (notes.yaml and the notes sign-in).")
+    else:
+        typer.secho(
+            f"  warning: notes for the developer can't be sent: {problem}.",
+            err=True,
+            fg=typer.colors.YELLOW,
+        )
 
 
 @app.command("families")
@@ -663,7 +686,8 @@ PreviewOption = Annotated[
 
 @app.command()
 def remind(live: LiveOption = False, preview: PreviewOption = False) -> None:
-    """Email the manager about overdue invoices/staff payments. Dry run unless told otherwise."""
+    """Email the manager about overdue invoices now, whatever the day of the month. Dry
+    run unless told otherwise."""
     dry_run = _settings().dry_run and not live
     typer.echo(
         f"remind: {'DRY RUN, nothing will be sent' if dry_run else 'LIVE, emails will be sent'}"
@@ -677,7 +701,40 @@ def run(live: LiveOption = False) -> None:
     dry_run = _settings().dry_run and not live
     _stage("sync", _sync)
     _stage("reconcile", _reconcile)
-    _stage("remind", lambda: _remind(dry_run))
+    _stage("remind", lambda: _monthly_remind(dry_run))
+
+
+def _today() -> date:
+    from invoice_tracking.ports.clock import SystemClock
+
+    return SystemClock().today()
+
+
+def _monthly_remind(dry_run: bool) -> None:
+    """``run``'s remind stage: only on ``invoices.reminder_day_of_month`` (or the first
+    run after it), once a month. A failed or impossible check isn't recorded, so the
+    next run tries again."""
+    from invoice_tracking.services.reminders import next_reminder_check, reminder_check_due
+    from invoice_tracking.storage.sqlite_repository import SqliteRepository
+
+    config = load_config(_settings())
+    day = config.rules.invoices.reminder_day_of_month
+    if day is None:
+        _remind(dry_run)
+        return
+    engine = make_engine(config.settings.db_path)
+    init_db(engine)
+    repository = SqliteRepository(engine)
+    today = _today()
+    if not reminder_check_due(today, day, repository.get_reminder_check_on(dry_run=dry_run)):
+        typer.echo(
+            f"remind: skipped. Reminder emails go out once a month; next check "
+            f"{next_reminder_check(today, day):%d %b %Y}. "
+            "`invoice-tracking remind` checks now."
+        )
+        return
+    _remind(dry_run)
+    repository.set_reminder_check_on(today, dry_run=dry_run)
 
 
 # --------------------------------------------------------------------------- home
@@ -882,6 +939,99 @@ def auth_test_email() -> None:
         typer.secho(f"auth test-email: {exc}", err=True, fg=typer.colors.RED)
         raise typer.Exit(code=2) from None
     typer.echo(f"Test email sent to {account}. Check that inbox.")
+
+
+def _developer_email(settings: Settings) -> str:
+    """``developer_email`` from ``notes.yaml``; exits with a message if not set."""
+    from invoice_tracking.settings import load_developer_email
+
+    try:
+        address = load_developer_email(settings.config_dir / "notes.yaml", settings.manager_email)
+    except ConfigError as exc:
+        typer.secho(f"auth: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2) from None
+    if address is None:
+        typer.secho(
+            f"auth: set developer_email in {settings.config_dir / 'notes.yaml'} first "
+            "(the developer's own Gmail address).",
+            err=True,
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=2)
+    return address
+
+
+@auth_app.command("gmail-notes")
+def auth_gmail_notes() -> None:
+    """Once, on the real tracker's Mac: the developer signs in with their own Google
+    account so the Operations tab can email notes to them (gmail.send.self only: it can
+    send to the developer's own address and nowhere else, and can't read mail)."""
+    from invoice_tracking.connectors.email.gmail_notes_sender import GMAIL_NOTES_LOGIN_SCOPES
+    from invoice_tracking.connectors.email.oauth import (
+        GmailAuthError,
+        authorize,
+        email_from_id_token,
+        save_token_account,
+    )
+    from invoice_tracking.domain.households import normalize_email
+
+    settings = _settings()
+    expected = _developer_email(settings)
+    token = settings.gmail_notes_token
+    typer.echo(f"Sign in as the developer ({expected}) in the browser that opens.")
+    try:
+        credentials = authorize(
+            client_secrets_path=settings.gmail_client_secrets,
+            token_path=token,
+            scopes=GMAIL_NOTES_LOGIN_SCOPES,
+        )
+    except GmailAuthError as exc:
+        typer.secho(f"auth gmail-notes: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2) from None
+    account = email_from_id_token(getattr(credentials, "id_token", None))
+    if account is None or normalize_email(account) != normalize_email(expected):
+        token.unlink(missing_ok=True)  # never keep a sign-in for the wrong account
+        typer.secho(
+            "auth gmail-notes: signed in as "
+            + (account or "an account Google didn't name")
+            + f", not {expected} (developer_email in notes.yaml). Nothing was saved; "
+            "run it again and choose the developer's account.",
+            err=True,
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=2)
+    save_token_account(token, account)
+    log.info("gmail_notes.authorised")  # no address or token in logs
+    typer.echo(
+        f"Notes sign-in saved for {account}: the Operations tab can now email notes to "
+        f"that address (and only to it).\nToken saved to {token} (owner-only; never "
+        "commit it).\nNext: `invoice-tracking auth test-notes` sends one test note."
+    )
+
+
+@auth_app.command("test-notes")
+def auth_test_notes() -> None:
+    """Send one short test note to the developer, to check the notepad works."""
+    from invoice_tracking.connectors.email.gmail_notes_sender import GmailNotesSender
+    from invoice_tracking.connectors.email.oauth import GmailAuthError, token_account
+    from invoice_tracking.services.notes import NOTE_SUBJECT_PREFIX, notes_problem
+
+    settings = _settings()
+    address = _developer_email(settings)
+    if problem := notes_problem(address, token_account(settings.gmail_notes_token)):
+        typer.secho(f"auth test-notes: {problem}.", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2)
+    sender = GmailNotesSender(token_path=settings.gmail_notes_token, developer_email=address)
+    try:
+        sender.send(
+            f"{NOTE_SUBJECT_PREFIX} Test note",
+            "This is a test from invoice-tracking. Notes from the Operations tab will "
+            "arrive here.\n",
+        )
+    except GmailAuthError as exc:
+        typer.secho(f"auth test-notes: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2) from None
+    typer.echo(f"Test note sent to {address}. Check that inbox.")
 
 
 if __name__ == "__main__":

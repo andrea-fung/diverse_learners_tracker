@@ -226,12 +226,22 @@ CREATE TABLE IF NOT EXISTS parent_names (
 );
 
 -- A cash/cheque family's month marked Paid in the Review queue (v17, docs/PAYMENTS.md
--- section 8): paid in full, no amount. Deleted by "Undo" in the "Paid by hand" list.
+-- section 8): paid in full, no amount. Deleted by services.review.undo_cash_paid.
 CREATE TABLE IF NOT EXISTS cash_payments (
     household_id   TEXT NOT NULL,
     billing_month  TEXT NOT NULL,
     marked_on      TEXT NOT NULL,
     PRIMARY KEY (household_id, billing_month)
+);
+
+-- A note from the Operations tab's notepad that hasn't been sent to the developer yet
+-- (v19, docs/OPERATIONS_TAB.md section 5.4). Saved just before sending, deleted once
+-- Gmail accepts it: a row still here failed (last_error says why, in plain words).
+CREATE TABLE IF NOT EXISTS unsent_notes (
+    note_id     TEXT PRIMARY KEY,
+    written_at  TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    last_error  TEXT
 );
 
 -- Months the manager ticked for an email whose invoices named no month (v5). Applied

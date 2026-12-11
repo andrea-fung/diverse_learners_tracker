@@ -81,6 +81,24 @@ while it's open brings back the same window.
 `make desktop` from the project folder. It runs the current code from `.venv`, with the
 same window and the same data home.
 
+### Keeping the data up to date (sync)
+
+Opening the app doesn't sync. The dashboard only shows what's already in the database.
+New TutorBird invoices, Gmail, payments and calendar lessons come in through
+`invoice-tracking run` (sync → reconcile → remind), in one of two ways:
+
+- **By hand**: run `invoice-tracking run` in Terminal, then refresh the app (or switch
+  tabs) to see the new data. This is the usual way on the development Mac.
+- **Automatically, every day**: `make install-schedule` from the project folder, once.
+  It installs a launchd job that runs `invoice-tracking run` every day, whether the
+  app is open or not. If the Mac is asleep when a run is due, the job runs when it wakes.
+  `make uninstall-schedule` removes it. Install it **on the real tracker's Mac only**:
+  it's the one Mac that sends reminders. Section 12.3 step 8 covers installing,
+  checking and testing it, and the Calendar permission the job needs.
+
+Saving in the Operations tab, or answering a review card, reconciles at once but doesn't
+sync.
+
 ### Update
 
 **On the development Mac** (where the code changes):
@@ -112,7 +130,7 @@ addresses, amounts or email subjects.
 |---|---|
 | `desktop.log` | The app starting and stopping, and why the dashboard failed to start. |
 | `server.log` | The dashboard server's own output. Moved to `server.log.1` when it passes 5 MB. |
-| `run.out.log`, `run.err.log` | The launchd job (`invoice-tracking run` every 5 days). |
+| `run.out.log`, `run.err.log` | The launchd job (`invoice-tracking run` every day). |
 
 ### Troubleshooting
 
@@ -256,8 +274,14 @@ program was started from" (the **working directory**).
 - **`logs_dir()`**: `~/Library/Logs/Diverse-learners/Invoice Tracker`.
 - **`seed_home(home)`**: creates the folders (`data/`, `config/`, `secrets/`, `run/`). It
   copies the bundled default `rules.yaml` and `matching_rules.yaml`, and the
-  `*.example.yaml` files as `invoice_schedules.yaml` and `staff.yaml`, **only if each file is
-  missing**. It never overwrites. Both the app and the CLI call it.
+  `*.example.yaml` files as `invoice_schedules.yaml`, `staff.yaml`, `payment_method.yaml`
+  and `notes.yaml`, **only if each file is missing**. It never overwrites. Both the app and
+  the CLI call it.
+- **`staff.yaml` and `payment_method.yaml` can be edited in the dashboard's Operations tab**
+  (built 11 Dec 2026, [OPERATIONS_TAB.md](OPERATIONS_TAB.md), ADR 0019). Each save checks
+  the file, backs up the old one to `<home>/config/backup/` and rewrites it with the
+  example's header. Hand edits still work; a save is refused if the file changed since the
+  tab read it.
 - **Changed default rules don't reach an existing home.** Because `seed_home` never
   overwrites, the home keeps the `rules.yaml` and `matching_rules.yaml` it was first given.
   If a code update (or a rebuilt `.app`) changes those files in the project's `config/`,
@@ -270,8 +294,8 @@ program was started from" (the **working directory**).
   - **`invoice-tracking home update-rules`** (added Dec 2026; `make update` runs it). It
     replaces each rule file that differs from the project's default, after copying the old
     one to `<home>/config/backup/<name>.<date-time>`. `--check` only lists what would
-    change. It never touches `staff.yaml`, `invoice_schedules.yaml`, `.env` or the
-    database. Any hand edit to the home's rule files is replaced, so make lasting rule
+    change. It never touches `staff.yaml`, `invoice_schedules.yaml`,
+    `payment_method.yaml`, `notes.yaml`, `.env` or the database. Any hand edit to the home's rule files is replaced, so make lasting rule
     changes in the project's `config/` instead, on the development Mac.
 
   A later Settings screen (section 9) could offer this as a "reset to default" action.
@@ -374,20 +398,44 @@ Put the launcher in a new package, `src/invoice_tracking/desktop/`.
   - **TODO**, light red: not sent, due (grace period) or overdue. If a student has
     several due dates billing the same month and any isn't sent, the cell is TODO.
   - Blank: no invoice due for that student that month.
-  - **The latest 6 months** (decided Dec 2026; `dashboard.matrix_months` in
-    `rules.yaml`). Columns fill up to 6, then the oldest drops off as each new month
-    arrives. Reconcile keeps enough data for that (`reconciliation.lookback_days: 184`
-    always holds 6 monthly due dates), but never tracks a due date before
-    `reconciliation.start_on` (1 Sep 2026), so the matrix doesn't reach back before the
-    tracker's emails start. With that start date: Aug–Nov now, Aug–Dec from 1 Jan,
-    Aug–Jan from 1 Feb, then Sep–Feb from 1 Mar. A month that drops off is gone from the
-    tiles and reminders too, even if its cells were TODO.
+  - **The latest 6 months, from September 2026** (decided Dec 2026;
+    `dashboard.matrix_months` and `dashboard.first_month` in `rules.yaml`). Columns
+    fill up to 6, then the oldest drops off as each new month arrives. Reconcile keeps
+    enough data for that (`reconciliation.lookback_days: 184` always holds 6 monthly due
+    dates), but never tracks a due date before `reconciliation.start_on` (1 Sep 2026).
+    `first_month` hides invoice months before September 2026 everywhere on the
+    dashboard (matrix, table and tiles), so the August invoice (due 1 Sep) isn't shown.
+    So: Sep–Nov now, Sep–Dec from 1 Jan, Sep–Jan from 1 Feb, Sep–Feb from 1 Mar, then
+    Oct–Mar from 1 Apr. A month that drops off is gone from the tiles and reminders
+    too, even if its cells were TODO.
+  - **"?" after a cell's word: months unconfirmed** (10 Dec 2026). The cell was
+    counted from months the tracker worked out (from the send date, or from the subject
+    or other filenames) and its months question is still in the Review queue. Hovering
+    explains; the legend shows the entry only while there is one.
+  - **"(cash/cheque)" after a student's name** (10 Dec 2026): the family pays by cash
+    or cheque (`payment_method.yaml`), so its yellow cells wait for a **Paid** click in
+    the Review queue, not an e-transfer.
   - Paid is decided per family and month: every sibling's sent cell turns green
     together. Cash and cheque payments are marked
     **Paid** by hand from the Review queue ([PAYMENTS.md](PAYMENTS.md) section 8).
   - Built in `dashboard/view_model.py` (`InvoiceMatrix`, `invoice_matrix`) and drawn
     as an HTML table in `dashboard/app.py` (`MATRIX_COLOURS`). It replaced the list of
     overdue and due rows; the tiles still count them.
+- **Staff pay tab: a matrix** (10 Dec 2026, [PAYMENTS.md](PAYMENTS.md) section 9;
+  [ADR 0017](adr/0017-staff-pay-as-a-running-balance.md)).
+  - One row per staff member, one column per week (Monday to Sunday), the latest 12
+    weeks up to the current one (`dashboard.staff_weeks` in `rules.yaml`). A staff
+    member with no lessons in those weeks has no row.
+  - Each cell shows what that week's lessons are worth (hours × wage; 50-minute lessons
+    charged as 60). **Green** once every lesson that week is paid (payments pay the
+    oldest lessons first); uncoloured while some is still unpaid; blank with no
+    lessons. With no wage in `staff.yaml`, the cell shows just the hours ("wage not
+    set" on hover). Hovering shows the hours and what's unpaid.
+  - The **Staff pay owed** tile adds up everyone's unpaid lessons. There are no pay
+    periods, due dates or staff reminders.
+  - Built in `dashboard/view_model.py` (`StaffMatrix`, `staff_matrix`) and drawn in
+    `dashboard/app.py` (`_staff_matrix_html`), with the same colours as the Invoices
+    matrix.
 
 ## 7. Packaging (PyInstaller)
 
@@ -501,7 +549,7 @@ These rules apply now so that a Settings tab can be added later without moving f
 
 1. It opens from Finder: the window appears at once, then the dashboard. No Terminal and
    no browser open.
-2. All three tabs work: Review queue, Invoices, Staff payments.
+2. All four tabs work: Review queue, Invoices, Staff pay, Operations.
 3. A review decision saves and reconcile updates the Invoices tab.
 4. After `invoice-tracking sync` in Terminal, the open dashboard refreshes within 60 s.
 5. It uses the database in the data home (`invoice-tracking home show`), and the data is
@@ -532,8 +580,10 @@ These rules apply now so that a Settings tab can be added later without moving f
       the DL Tracker name and Quit were checked in Dec 2026; the window itself and a
       review decision saving are for the user to confirm.
 
-Keep changes to the dashboard and business logic to the minimum above: none in `app.py`
-or `view_model.py`.
+While the app was first built (Dec 2026), the dashboard and business logic were left
+unchanged (`app.py`, `view_model.py`), so the app only wrapped the existing dashboard.
+Dashboard features added since (the matrices, payments, new review cards) show in the
+app after `make app`, or `make update` on the real tracker (section 12.4).
 
 ## 12. A second Mac: the real tracker on another computer
 
@@ -654,13 +704,28 @@ On the **other Mac**, unless a step says otherwise:
      this Mac's; type or paste them on that Mac, never send them by email or chat.
    - `secrets/gmail_client_secret.json`: the same Google OAuth client file as this Mac's.
      Bring it across by AirDrop or a USB drive.
-   - `config/staff.yaml` and `config/invoice_schedules.yaml`: the real lists, replacing the
-     fictional ones. Copying this Mac's two files across is the simplest.
+   - `config/staff.yaml`, `config/invoice_schedules.yaml` and
+     `config/payment_method.yaml`: the real lists, replacing the fictional ones. Copying
+     this Mac's three files across is the simplest. `staff.yaml` holds the wages and the
+     owner's name (`owner_names`); `payment_method.yaml` lists the families who pay by
+     cash or cheque. Without it, no "Cash/cheque payment" cards appear on that Mac, and
+     those families' months stay yellow. `invoice-tracking config-check` then says how
+     many cash/cheque families are listed. After setup, both files can be changed in the
+     dashboard's Operations tab.
+   - `config/notes.yaml`: `developer_email`, the developer's own Gmail address, for the
+     Operations tab's notepad ([OPERATIONS_TAB.md](OPERATIONS_TAB.md) section 5).
 4. **Gmail**: `invoice-tracking auth gmail`, signed in as the business mailbox (the same
    one this Mac uses). Then `invoice-tracking auth test-email`. If the Google consent
    screen is in Testing mode, the mailbox must be a test user (it already is), and Google
    ends the sign-in after 7 days, so publish the consent screen (In production) for a
    sign-in that lasts.
+
+   **Notes for the developer** (optional): with `developer_email` set in `notes.yaml`,
+   the developer runs `invoice-tracking auth gmail-notes` on that Mac and signs in with
+   **their own** Google account (it can only send to that address, and can't read mail;
+   ADR 0020). Then `invoice-tracking auth test-notes`. If the consent screen is in Testing
+   mode, add the developer's address as a test user first. `config-check` says whether
+   notes are set up.
 5. **Calendar** (the TutorBird lessons, [PAYMENTS.md](PAYMENTS.md) section 5.3): add the
    Google account in System Settings → Internet Accounts with Calendars on, tick the
    lessons calendar in the Calendar app, and put its name in `.env`
@@ -682,13 +747,13 @@ On the **other Mac**, unless a step says otherwise:
    reminders. The launchd job isn't installed on the development Mac (checked Dec 2026),
    so there's nothing to remove here.
    1. **Install it**: `make install-schedule` from the project folder. It runs
-      `invoice-tracking run` (sync → reconcile → remind) every 5 days, from the project's
+      `invoice-tracking run` (sync → reconcile → remind) every day, from the project's
       `.venv`, so `make update` changes what it runs without reinstalling it. The first
-      run is 5 days after installing (`RunAtLoad` is off). If the Mac is asleep at that
+      run is a day after installing (`RunAtLoad` is off). If the Mac is asleep at that
       moment, the job runs when it wakes.
    2. **Check it's loaded**: `launchctl print gui/$(id -u)/com.invoicetracking.run | head`
       shows the job. "Could not find service" means it isn't installed.
-   3. **Try it now, without waiting 5 days**:
+   3. **Try it now, without waiting a day**:
       `launchctl kickstart gui/$(id -u)/com.invoicetracking.run`, then read
       `~/Library/Logs/Diverse-learners/Invoice Tracker/run.out.log` and `run.err.log`.
       This is the real test of **Calendar access**. The job runs without Terminal, so the
@@ -700,8 +765,9 @@ On the **other Mac**, unless a step says otherwise:
       re-read old email.
    4. **Turn on real reminders** only once the dry runs look right: add
       `INVOICE_TRACKING_DRY_RUN=false` to that Mac's `.env`. Until then every run, by hand
-      or scheduled, only says what it would send. The next scheduled run (or a kickstart)
-      sends for real. Check the first one in the logs, and with the manager.
+      or scheduled, only says what it would send. Reminder emails go out once a month,
+      on the 8th (or the first run after it; ADR 0021), so the first real one is on the
+      next 8th. `invoice-tracking remind` sends any overdue reminders at once. Check the first one in the logs, and with the manager.
    5. **To stop it**: `make uninstall-schedule`. Do this before the tracker moves to a
       different Mac, so only one Mac ever sends reminders.
 

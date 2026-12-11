@@ -29,6 +29,7 @@ from invoice_tracking.domain.models import (
     ReviewItem,
     StaffBalance,
     StaffWeek,
+    Student,
 )
 from invoice_tracking.notifications.templates import name_lookups
 from invoice_tracking.parsers.email_parser import (
@@ -87,6 +88,11 @@ class InvoiceMatrix:
     #: ``(row label, month)`` cells counted from deduced months whose question in the
     #: Review queue is still unanswered ("months unconfirmed").
     unconfirmed: frozenset[tuple[str, date]] = frozenset()
+
+    @property
+    def todo(self) -> int:
+        """How many invoices still need to be sent: the matrix's TODO cells."""
+        return sum(cell is MatrixCell.TODO for _, cells in self.rows for cell in cells)
 
 
 def invoice_matrix(
@@ -161,7 +167,7 @@ class StaffCell:
 
 @dataclass(frozen=True, slots=True)
 class StaffMatrix:
-    """The Staff payments tab: one row per staff member (by name), one column per week
+    """The Staff pay tab: one row per staff member (by name), one column per week
     (its Monday, oldest first) from the first week anyone taught to the current week.
     A cell is None when they taught nothing that week."""
 
@@ -278,17 +284,6 @@ class ReviewRow:
 
 
 @dataclass(frozen=True, slots=True)
-class CashPaidRow:
-    """A cash/cheque family's month marked Paid, listed under "Paid by hand" so a
-    mistake can be undone."""
-
-    household_id: str
-    family: str
-    billing_month: date
-    marked_on: date
-
-
-@dataclass(frozen=True, slots=True)
 class AddressOption:
     address: str
     household_id: str | None  # None: not a family email on file
@@ -361,7 +356,6 @@ class DashboardData:
     staff: StaffMatrix = field(default_factory=StaffMatrix)
     review: Sequence[ReviewRow] = field(default_factory=tuple)
     short_emails: Sequence[EmailCheckRow] = field(default_factory=tuple)
-    cash_paid: Sequence[CashPaidRow] = field(default_factory=tuple)
     parents: Sequence[ParentOption] = field(default_factory=tuple)
     students: Sequence[StudentOption] = field(default_factory=tuple)
     staff_options: Sequence[StaffOption] = field(default_factory=tuple)
@@ -403,6 +397,9 @@ EMAIL_TYPO_KIND = "Family email may be mistyped"
 MONTHS_FROM_EMAIL_KIND = "Months taken from the email"
 #: Has a cash/cheque family paid this month's invoice? (docs/PAYMENTS.md section 8)
 CASH_PAYMENT_KIND = "Cash/cheque payment"
+#: The same question for a family since taken off the cash/cheque list: the month was
+#: sent while it paid by cash or cheque (reconcile keeps these items open).
+FORMER_CASH_PAYMENT_KIND = "Former cash/cheque family"
 #: Added to the Invoices matrix row of a student whose family pays by cash or cheque.
 CASH_MARK = " (cash/cheque)"
 
@@ -429,6 +426,46 @@ _REVIEW_KINDS = {
     ("parent_name", None): PARENT_NAME_KIND,
     ("cash_payment", None): CASH_PAYMENT_KIND,
 }
+
+
+def family_labels(students: Sequence[Student]) -> dict[str, str]:
+    """Household ID -> "Parent (Student, Student)", the label of the which-family
+    drop-downs. The parent is the Invoices tab's (``name_lookups``); with none, the
+    students' names stand in."""
+    _, parent_names = name_lookups(students)
+    labels: dict[str, str] = {}
+    for household, members in HouseholdIndex.build(students).group(students).items():
+        names = ", ".join(s.display_name for s in members)
+        parent = parent_names.get(household) or next(
+            (parent_names[s.student_id] for s in members if s.student_id in parent_names), None
+        )
+        labels[household] = f"{parent or names} ({names})"
+    return labels
+
+
+def family_choices(
+    students: Sequence[Student], exclude: Container[str] = (), *, active_only: bool = True
+) -> tuple[ParentOption, ...]:
+    """The families to pick from, by label (docs/OPERATIONS_TAB.md section 4.2): each
+    household (``HouseholdIndex``, ADR 0015) as its ID and ``family_labels`` label,
+    leaving out ``exclude`` (household IDs) and, with ``active_only``, households with
+    no active student."""
+    labels = family_labels(students)
+    active = {
+        household
+        for household, members in HouseholdIndex.build(students).group(students).items()
+        if any(s.active for s in members)
+    }
+    return tuple(
+        sorted(
+            (
+                ParentOption(household_id=h, label=label)
+                for h, label in labels.items()
+                if h not in exclude and (h in active or not active_only)
+            ),
+            key=lambda p: p.label.casefold(),
+        )
+    )
 
 
 def load_dashboard_data(
@@ -625,6 +662,8 @@ def load_dashboard_data(
         label = _REVIEW_KINDS.get((kind, item.match.rule_id)) or _REVIEW_KINDS.get(
             (kind, None), "Review"
         )
+        if kind == "cash_payment" and item.match.target_id not in cash_households:
+            label = FORMER_CASH_PAYMENT_KIND
         lesson = lesson_of.get(rest) if kind == "lesson" else None
         payment = payment_of.get(rest) if kind == "staff_payment" else None
         family_payment = family_payment_of.get(rest) if kind == "family_payment" else None
@@ -716,30 +755,7 @@ def load_dashboard_data(
     )
 
     review_rows = tuple(review)
-    cash_paid = tuple(
-        CashPaidRow(
-            household_id=p.household_id,
-            family=family(
-                p.household_id, [s.student_id for s in households.get(p.household_id, ())]
-            ),
-            billing_month=p.billing_month,
-            marked_on=p.marked_on,
-        )
-        for p in sorted(cash_marks, key=lambda p: (p.billing_month, p.household_id), reverse=True)
-    )
-    parents = tuple(
-        sorted(
-            (
-                ParentOption(
-                    household_id=h,
-                    label=f"{family(h, [s.student_id for s in members])} "
-                    f"({', '.join(s.display_name for s in members)})",
-                )
-                for h, members in households.items()
-            ),
-            key=lambda p: p.label.casefold(),
-        )
-    )
+    parents = family_choices(students, active_only=False)
     student_options = tuple(
         sorted(
             (
@@ -761,7 +777,6 @@ def load_dashboard_data(
         staff=staff,
         review=review_rows,
         short_emails=short_emails,
-        cash_paid=cash_paid,
         parents=parents,
         students=student_options,
         staff_options=tuple(

@@ -27,6 +27,7 @@ from invoice_tracking.domain.models import (
     StaffPayment,
     Student,
     StudentInvoiceSent,
+    UnsentNote,
 )
 from invoice_tracking.ports.repository import (
     UpsertResult,
@@ -96,6 +97,7 @@ class InMemoryRepository:
         self.invoice_counts: dict[str, int] = {}
         self.resolved_email_checks: set[str] = set()
         self.cash_payments: dict[tuple[str, date], CashPayment] = {}
+        self.unsent_notes: dict[str, UnsentNote] = {}
         self.review_rules: dict[str, tuple[ReviewDecision, str | None]] = {}
         self.invoice_findings: list[InvoiceFinding] = []
         self.email_checks: list[InvoiceEmailCheck] = []
@@ -103,6 +105,7 @@ class InMemoryRepository:
         self.family_findings: list[FamilyPaymentFinding] = []
         self.reminder_log: list[Reminder] = []
         self.last_sync_at: datetime | None = None
+        self.reminder_check_on: dict[bool, date] = {}
         self.payments_synced_at: datetime | None = None
 
     # ---- ingestion -----------------------------------------------------------
@@ -418,7 +421,10 @@ class InMemoryRepository:
         item = self.review_items.get(review_id)
         if item is not None:
             self.review_items[review_id] = item.model_copy(
-                update={"decision": ReviewDecision.SUPERSEDED}
+                update={
+                    "decision": ReviewDecision.PENDING,
+                    "decided_target_id": None,
+                }
             )
 
     def list_month_corrections(self) -> dict[str, tuple[date, ...]]:
@@ -429,6 +435,21 @@ class InMemoryRepository:
 
     def list_resolved_email_checks(self) -> set[str]:
         return set(self.resolved_email_checks)
+
+    # ---- notes for the developer ---------------------------------------------
+    def add_unsent_note(self, note: UnsentNote) -> None:
+        self.unsent_notes[note.note_id] = note
+
+    def note_failed(self, note_id: str, error: str) -> None:
+        if note_id in self.unsent_notes:
+            note = self.unsent_notes[note_id]
+            self.unsent_notes[note_id] = note.model_copy(update={"last_error": error})
+
+    def delete_unsent_note(self, note_id: str) -> None:
+        self.unsent_notes.pop(note_id, None)
+
+    def list_unsent_notes(self) -> Sequence[UnsentNote]:
+        return sorted(self.unsent_notes.values(), key=lambda n: (n.written_at, n.note_id))
 
     def list_address_notes(self) -> list[tuple[str, str]]:
         return list(self.address_notes)
@@ -445,3 +466,9 @@ class InMemoryRepository:
 
     def set_payments_synced_at(self, when: datetime) -> None:
         self.payments_synced_at = when
+
+    def get_reminder_check_on(self, *, dry_run: bool) -> date | None:
+        return self.reminder_check_on.get(dry_run)
+
+    def set_reminder_check_on(self, when: date, *, dry_run: bool) -> None:
+        self.reminder_check_on[dry_run] = when

@@ -187,7 +187,9 @@ ignored ("ANA-MARÍA  LÓPEZ" matches "Ana Maria Lopez").
 ## 5. Staff payments
 
 Built 9 Dec 2026 (step 4). Run `invoice-tracking sync` and `reconcile` (or `run`), then
-check the dashboard's Staff payments tab.
+check the dashboard's Staff pay tab. Staff, wages and payee names can be changed in
+the dashboard's Operations tab (11 Dec 2026, [OPERATIONS_TAB.md](OPERATIONS_TAB.md)
+section 3); someone who leaves is marked as left, never deleted.
 
 ### 5.1 Who was paid
 
@@ -422,7 +424,8 @@ green months until the payer cards are answered and November's invoices are paid
 
 ## 7. Families who pay by cash or cheque
 
-**Built** (step 7, 10 Dec 2026).
+**Built** (step 7, 10 Dec 2026). Families can be added (by name) or removed in the
+dashboard's Operations tab (11 Dec 2026, [OPERATIONS_TAB.md](OPERATIONS_TAB.md) section 4).
 
 - **The list:** `config/payment_method.yaml` (personal, gitignored, seeded from
   `payment_method.example.yaml`):
@@ -455,7 +458,7 @@ A new review item kind, **Cash/cheque payment**, in the Review queue:
   month, covering all siblings. Months before `dashboard.first_month` get none, nor
   does a month already paid by e-transfer. Each reconcile adds the newly sent months
   (the dashboard re-runs reconcile after every decision), and closes cards no longer
-  needed, e.g. for a family taken off the list.
+  needed (marked paid, or paid by e-transfer).
 - **The card:** the family (parent name and students), the invoice month, and the date
   the invoice was first sent. Its review ID is
   `manual_review:cash_payment:<household>:<YYYY-MM>`.
@@ -465,9 +468,15 @@ A new review item kind, **Cash/cheque payment**, in the Review queue:
   mark is kept in `cash_payments` (schema v17, rebuilt in v18) with the day it was clicked, apart from
   the review item.
 - **Not paid yet:** do nothing. The item stays in the queue until it's marked.
-- **A mistake:** a payment marked by error can be undone from a "Paid by hand" list at the
-  bottom of the Review queue (like "Resolved" short emails): **Undo** deletes the mark,
-  the month goes back to INVOICED and the item returns.
+- **A mistake:** there is no Undo in the dashboard (removed 11 Dec 2026). A payment
+  marked by error is fixed by the developer with `undo_cash_paid`, which deletes the
+  mark: the month goes back to INVOICED and the item returns.
+- **A family taken off the list** (decided 11 Dec 2026): its unanswered items stay,
+  titled **Former cash/cheque family**, since those months were sent while it paid by
+  cash or cheque. They have a second answer, **Not paid by cash/cheque** (the family
+  will pay that month another way; closed for good). An e-transfer paying the month
+  also closes one. The family's later months get no item. Months already marked paid
+  stay paid. ([ADR 0018](adr/0018-cash-and-cheque-payments-marked-in-review.md) point 8.)
 - Mark payments on the **real tracker's Mac only** ([DESKTOP_APP.md](DESKTOP_APP.md)
   section 12). Marks made on the development Mac stay in its test database.
 
@@ -484,7 +493,7 @@ A new review item kind, **Cash/cheque payment**, in the Review queue:
 
   A cash/cheque family's students show "(cash/cheque)" after their name: their
   yellow cells are waiting for a **Paid** click, not an e-transfer.
-- **Staff payments tab** (a matrix since 10 Dec 2026): staff down, weeks across
+- **Staff pay tab** (a matrix since 10 Dec 2026): staff down, weeks across
   (Monday to Sunday, the latest 12 up to the current week: `dashboard.staff_weeks` in
   `rules.yaml`; a staff member with no lessons in them has no row). Each cell
   shows what that week's lessons are worth (hours × wage), **green once every lesson
@@ -495,7 +504,7 @@ A new review item kind, **Cash/cheque payment**, in the Review queue:
   - built: "Which staff member taught this?" (step 3), "Staff payment", now from
     email instead of the calendar (step 4), and "Payer not on file" / "Payer matches
     several families" (step 5);
-  - built (step 7): "Cash/cheque payment", plus the "Paid by hand" list;
+  - built (step 7): "Cash/cheque payment";
   - not needed (decided 10 Dec 2026): "Which months does this payment cover?", since
     every e-transfer subject carries the amount (section 6.3).
 - **No Payments tab** (decided 9 Dec 2026).
@@ -655,7 +664,7 @@ amount, so pay is checked against hours × wage (section 5.3).
      partly paid, wage not set). Overdue periods get the existing reminder.
    - **Revised 10 Dec 2026:** periods, due dates and staff reminders replaced by a
      running balance per staff member (section 5.2; schema v15).
-   - Dashboard: the Staff payments tab (hours, owed, paid, credit, due, paid on,
+   - Dashboard: the Staff pay tab (hours, owed, paid, credit, due, paid on,
      status, newest first) and the "Staff payment" card (REVIEW_QUEUE.md section 7).
    - Schema v10: `staff_payments` rebuilt for emails (the calendar version was never
      filled); findings gain hours, owed, paid, credit and payment dates.
@@ -671,8 +680,8 @@ amount, so pay is checked against hours × wage (section 5.3).
    `invoices.payment_tolerance`, the invoices' Start date, `family_payment_findings`
    (schema v13), and PAID (green) on the Invoices matrix. Section 6.3, "As built".
 7. ~~**Cash/cheque**~~ (done 10 Dec 2026): `payment_method.yaml`, `invoice-tracking
-   families`, the "Cash/cheque payment" review item, `cash_payments` (schemas v17 and v18) and
-   the "Paid by hand" list.
+   families`, the "Cash/cheque payment" review item, and `cash_payments` (schemas v17 and v18). The
+   "Paid by hand" Undo list was removed on 11 Dec 2026.
 8. ~~**ADRs, docs and checklist**~~ (done 10 Dec 2026):
    [ADR 0016](adr/0016-payments-from-interac-email-headers.md) (payments from Interac
    email headers), [ADR 0017](adr/0017-staff-pay-as-a-running-balance.md) (staff pay as

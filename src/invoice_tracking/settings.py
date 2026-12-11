@@ -16,6 +16,8 @@ environment variable holding one, is used as written.
    - ``matching_rules.yaml``: fuzzy-matching rules (``MatchingRules``)
    - ``invoice_schedules.yaml``: per-student invoice schedules (personal, gitignored)
    - ``staff.yaml``: staff roster (personal, gitignored)
+   - ``payment_method.yaml``: families who pay by cash or cheque (personal, gitignored)
+   - ``notes.yaml``: the developer's address for the notepad (personal, gitignored)
 
 No other module reads environment variables or config files directly.
 """
@@ -23,6 +25,7 @@ No other module reads environment variables or config files directly.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -48,7 +51,10 @@ __all__ = [
     "default_config_dir",
     "get_settings",
     "home_dir",
+    "load_cash_families",
+    "load_cash_families_with_notes",
     "load_config",
+    "load_developer_email",
     "load_invoice_schedules",
     "load_matching_rules",
     "load_owner_names",
@@ -61,6 +67,8 @@ __all__ = [
 ]
 
 STAFF_SOURCE_ID = "config/staff.yaml"
+#: One plain email address (no name, no list).
+_EMAIL_RE = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
 
 
 class ConfigError(RuntimeError):
@@ -138,6 +146,9 @@ class Settings(BaseSettings):
     # (gmail.readonly + gmail.send.self, docs/adr/0010).
     gmail_client_secrets: Path = Path("secrets/gmail_client_secret.json")
     gmail_token: Path = Path("secrets/gmail_token.json")
+    #: The notepad's own sign-in, to the developer's Gmail (gmail.send.self only,
+    #: docs/OPERATIONS_TAB.md section 5.3). Made by ``invoice-tracking auth gmail-notes``.
+    gmail_notes_token: Path = Path("secrets/gmail_notes_token.json")
 
     # macOS Calendar via EventKit (docs/adr/0009).
     #: Calendars holding the TutorBird lessons (docs/PAYMENTS.md section 5.3). Empty:
@@ -153,6 +164,7 @@ class Settings(BaseSettings):
         self.config_dir = _in(home, self.config_dir)
         self.gmail_client_secrets = _in(home, self.gmail_client_secrets)
         self.gmail_token = _in(home, self.gmail_token)
+        self.gmail_notes_token = _in(home, self.gmail_notes_token)
         self.zapier_bridge_dir = _in(REPO_ROOT, self.zapier_bridge_dir)
         return self
 
@@ -174,6 +186,7 @@ DEFAULT_CONFIG_FILES = (
     ("invoice_schedules.example.yaml", "invoice_schedules.yaml"),
     ("staff.example.yaml", "staff.yaml"),
     ("payment_method.example.yaml", "payment_method.yaml"),
+    ("notes.example.yaml", "notes.yaml"),
 )
 
 
@@ -242,6 +255,10 @@ class InvoiceRules(_RulesModel):
     #: October invoice) or ``same``. Used to match named attachments (docs/adr/0014).
     billing_month: BillingMonth = BillingMonth.PREVIOUS
     re_remind_after_days: int | None = Field(default=None, ge=1)
+    #: ``invoice-tracking run`` checks for reminders once a month, on this day (or the
+    #: first run after it, if the Mac was off). None = on every run. At most 28, so
+    #: every month has the day. ``invoice-tracking remind`` ignores it.
+    reminder_day_of_month: int | None = Field(default=None, ge=1, le=28)
     #: Family payments: an invoice paid within this much counts as paid in full
     #: (docs/PAYMENTS.md section 6.3).
     payment_tolerance: Decimal = Field(default=Decimal("1.00"), ge=0, decimal_places=2)
@@ -289,7 +306,7 @@ class DashboardRules(_RulesModel):
 
     #: The Invoices matrix shows at most this many invoice months, the latest ones.
     matrix_months: int = Field(default=6, ge=1)
-    #: The Staff payments matrix shows at most this many weeks, the latest ones.
+    #: The Staff pay matrix shows at most this many weeks, the latest ones.
     staff_weeks: int = Field(default=12, ge=1)
     #: No invoice month before this one is shown (matrix, table, tiles); the day is
     #: ignored. Reconcile and reminders are unaffected. None = show every month.
@@ -381,20 +398,49 @@ def load_cash_families(path: Path) -> tuple[str, ...]:
     """TutorBird family IDs from ``payment_method.yaml`` ``cash_or_cheque``: families
     who pay by cash or cheque (docs/PAYMENTS.md section 7). Empty if the file is
     missing (everyone pays by e-transfer) or the list is empty."""
+    return tuple(family_id for family_id, _ in load_cash_families_with_notes(path))
+
+
+def load_cash_families_with_notes(path: Path) -> tuple[tuple[str, str], ...]:
+    """``(family_id, note)`` for each ``cash_or_cheque`` entry, in file order; a
+    repeated family ID keeps its first entry. The note is "" when there is none (the
+    tracker ignores it; the Operations tab shows and edits it)."""
     if not path.is_file():
         return ()
     data = _read_yaml(path)
     entries = data.get("cash_or_cheque") or []
     if not isinstance(entries, list):
         raise ConfigError(f"cash_or_cheque in {path} must be a list")
-    ids: list[str] = []
+    found: dict[str, str] = {}
     for entry in entries:
         family_id = entry.get("family_id") if isinstance(entry, dict) else None
         if not isinstance(family_id, str) or not family_id.strip():
             raise ConfigError(f"every cash_or_cheque entry in {path} needs a family_id")
-        if family_id.strip() not in ids:
-            ids.append(family_id.strip())
-    return tuple(ids)
+        note = entry.get("note")
+        if note is not None and not isinstance(note, str):
+            raise ConfigError(f"cash_or_cheque note for {family_id.strip()} in {path} must be text")
+        found.setdefault(family_id.strip(), (note or "").strip())
+    return tuple(found.items())
+
+
+def load_developer_email(path: Path, manager_email: str | None = None) -> str | None:
+    """``developer_email`` from ``notes.yaml``: where the Operations tab's notes go
+    (docs/OPERATIONS_TAB.md section 5.2). None if the file is missing or the value is
+    blank ("not set"). Raises ``ConfigError`` if it isn't one email address, or if it
+    is the business account's (``manager_email``): notes go to the developer."""
+    if not path.is_file():
+        return None
+    value = _read_yaml(path).get("developer_email")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str) or not _EMAIL_RE.fullmatch(value.strip()):
+        raise ConfigError(f"developer_email in {path} must be one email address")
+    address = value.strip().lower()
+    if manager_email and address == manager_email.strip().lower():
+        raise ConfigError(
+            f"developer_email in {path} is the business account; use the developer's own"
+        )
+    return address
 
 
 def staff_source_ref(staff_id: str) -> SourceRef:
@@ -440,6 +486,14 @@ class AppConfig:
     def cash_families(self) -> tuple[str, ...]:
         """TutorBird family IDs of the families who pay by cash or cheque."""
         return load_cash_families(self.payment_method_path)
+
+    @property
+    def notes_path(self) -> Path:
+        return self.settings.config_dir / "notes.yaml"
+
+    def developer_email(self) -> str | None:
+        """Where the Operations tab's notes go; None if not set."""
+        return load_developer_email(self.notes_path, self.settings.manager_email)
 
 
 def load_config(settings: Settings | None = None) -> AppConfig:

@@ -8,7 +8,7 @@ It answers two questions and nags the manager when the answer is "no":
 2. **Has each staff member been paid for the lessons they taught?** Beem e-transfer
    confirmations in the manager's Gmail, against what each person's lessons are worth
    (from the macOS Calendar, × their hourly wage), as a running balance with the unpaid
-   lessons on the dashboard's Staff payments tab ([docs/PAYMENTS.md](docs/PAYMENTS.md)
+   lessons on the dashboard's Staff pay tab ([docs/PAYMENTS.md](docs/PAYMENTS.md)
    section 5).
 
 Also in the same document: **family payments**. Families' Interac e-transfers are
@@ -73,7 +73,7 @@ flowchart LR
 | Store | `storage/` | SQLite. Every ingest is an idempotent upsert |
 | Business logic | `services/` | sync, reconcile, remind. Ports only, never connectors |
 | Email content | `notifications/` | Templates for reminders |
-| UI | `dashboard/` | Read-only except for review decisions |
+| UI | `dashboard/` | Read-only except for review decisions and the Operations tab (staff, cash/cheque families, notes to the developer) |
 
 Why it's built this way: see the decision records in [`docs/adr/`](docs/adr/).
 
@@ -166,10 +166,11 @@ new default back (docs/DESKTOP_APP.md section 4).
 | `invoice-tracking families` | List each family's TutorBird family IDs, parent and students, marking cash/cheque families (to fill in `config/payment_method.yaml`; names people, so run it on your own Mac) |
 | `invoice-tracking lessons [--days N] [--show-unknown]` | Read the lessons calendar and show each staff member's lessons and hours (saves nothing; run in Terminal) |
 | `invoice-tracking reconcile` | Compare schedules and pay periods with the evidence and store the findings |
-| `invoice-tracking remind [--live]` | Email the manager about overdue items. **Dry run unless `--live` or `INVOICE_TRACKING_DRY_RUN=false`** |
-| `invoice-tracking run [--live]` | `sync` → `reconcile` → `remind` |
+| `invoice-tracking remind [--live]` | Email the manager about overdue invoices now, whatever the day. **Dry run unless `--live` or `INVOICE_TRACKING_DRY_RUN=false`** |
+| `invoice-tracking run [--live]` | `sync` → `reconcile` → `remind`; the remind step only once a month, on the 8th ([ADR 0021](docs/adr/0021-reminder-emails-once-a-month.md)) |
 | `invoice-tracking dashboard` | Open the tracker in the browser at http://127.0.0.1:8501 |
 | `invoice-tracking desktop` | Open the tracker in its own window, from the source (no build) |
+| `invoice-tracking auth gmail-notes` | Once, by the developer: sign in to their own Gmail so the Operations tab can email notes to them ([docs/OPERATIONS_TAB.md](docs/OPERATIONS_TAB.md)) |
 
 Each command also has a `make` target (`make sync`, `make dashboard`, …). Run `make help` for the full list.
 
@@ -208,7 +209,8 @@ All rules live in configuration, not code:
   family** ([ADR 0013](docs/adr/0013-track-invoices-per-family.md)). Each invoice email
   must carry *active students × months* invoices (e.g. "Invoice for August and September"
   to two siblings: 4); a short email is flagged on the dashboard. A due date with no
-  matching invoice is **overdue**, and the reminder (on the first run after it) names the
+  matching invoice is **overdue**, and the reminder (on the next monthly reminder day, the
+  8th: `reminder_day_of_month`) names the
   student, or the family and how many invoices are missing.
 - **Window** (`config/rules.yaml`, `reconciliation`): reconcile checks due dates from the
   last `lookback_days` (184: always 6 monthly due dates), never before `start_on`
@@ -231,17 +233,25 @@ All rules live in configuration, not code:
 - **Fuzzy matching** (`config/matching_rules.yaml`): the text patterns and the
   accept/review thresholds.
 
-### Schedule (every 5 days)
+### Schedule (every day)
 
 ```bash
-make install-schedule     # installs a LaunchAgent that runs `invoice-tracking run` every 5 days
+make install-schedule     # installs a LaunchAgent that runs `invoice-tracking run` every day
 make uninstall-schedule
 ```
 
 The plist template is in [`scheduling/`](scheduling/). Its logs go to
 `~/Library/Logs/Diverse-learners/Invoice Tracker/`. If the Mac is asleep when a run is due,
-launchd runs it on wake. A run every 5 days means a missed invoice is flagged within at most
-5 days. Running more often never produces duplicate reminders.
+launchd runs it on wake. A daily run keeps the dashboard within a day. (Every 5 days
+until 11 Dec 2026.) Reminder emails still go out only once a month: the run checks for
+them on the 8th (`invoices.reminder_day_of_month`), or on the first run after it if the
+Mac was off ([ADR 0021](docs/adr/0021-reminder-emails-once-a-month.md)). Running more
+often never produces duplicate reminders.
+
+The desktop app doesn't sync when it opens: without this job, data only comes in when
+`invoice-tracking run` is run by hand. Install the job on the real tracker's Mac only, the
+one Mac that sends reminders ([docs/DESKTOP_APP.md](docs/DESKTOP_APP.md), section 0
+"Keeping the data up to date" and section 12.3 step 8).
 
 ### Reminder safety
 
@@ -306,7 +316,7 @@ Each step builds on the one before. Every step's stubs are marked `TODO(task: <n
 config/            rules.yaml, matching_rules.yaml, *.example.yaml (real copies gitignored)
 docs/adr/          architecture decision records
 bridges/           Node bridge to Zapier Tables (Zapier SDK is TypeScript-only)
-scheduling/        launchd plist template (every 5 days)
+scheduling/        launchd plist template (every day)
 packaging/         PyInstaller spec and entry script for the desktop app
 scripts/           build_macos_app.sh (`make app`), update_tracker.sh (`make update`)
 src/invoice_tracking/

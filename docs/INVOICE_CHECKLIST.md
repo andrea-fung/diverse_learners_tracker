@@ -33,8 +33,11 @@ each stage needs the ones above it.
   section 9).
 - **All amounts are CAD** (`currency` in `config/rules.yaml`).
 - **Every student is invoiced monthly on the 1st** (the default schedule).
-- **One-week grace period:** an invoice due on the 1st is overdue (and reminded)
-  from the 8th (`reminder_delay_days: 7` in `config/rules.yaml`).
+- **One-week grace period:** an invoice due on the 1st is overdue from the 8th
+  (`reminder_delay_days: 7` in `config/rules.yaml`).
+- **Reminder emails once a month, on the 8th** (`reminder_day_of_month: 8`, decided
+  11 Dec 2026, [ADR 0021](adr/0021-reminder-emails-once-a-month.md)): `run` syncs every
+  day but checks for reminders only on that day, or the first run after it.
 - **An email's family comes from its To address only**, never from names in the
   email. An email to an address not on file goes to review. Gmail reads headers and
   attachment filenames only (no body, no Cc).
@@ -461,7 +464,7 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
          the manager's mailbox (the first sync reads 186 days back since Dec 2026);
       3. check the result with `invoice-tracking remind --preview`;
       4. only then `invoice-tracking remind --live`.
-- [ ] **launchd job every 5 days** ([ADR 0012](adr/0012-scheduling-every-five-days.md)).
+- [ ] **launchd job every day** ([ADR 0012](adr/0012-scheduling-every-five-days.md)).
       Start in dry run, and switch to live once a few dry runs look right.
 - [x] **Desktop app, DL Tracker** (Dec 2026, [DESKTOP_APP.md](DESKTOP_APP.md)): the
       dashboard in its own Mac window, built with `make app` (needs Apple's Command
@@ -494,7 +497,7 @@ All in [view_model.py](../src/invoice_tracking/dashboard/view_model.py) and
       `config/payment_method.yaml`, marked **Paid** from the Review queue. Staff pay is
       a running balance: lessons from the calendar (the teacher named in each title,
       50-minute lessons charged as 60) × hourly wage, paid off oldest first, shown week
-      by week on the Staff payments tab; no pay periods or staff reminders. The owner's
+      by week on the Staff pay tab; no pay periods or staff reminders. The owner's
       lessons (`owner_names`) are skipped.
   - [ ] Check on real mail what claiming a "Claim your deposit!" transfer sends, and
         what an expired or cancelled one looks like (PAYMENTS.md section 11).

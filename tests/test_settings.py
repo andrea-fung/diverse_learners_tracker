@@ -139,3 +139,40 @@ def test_example_staff_file_loads() -> None:
     roster = load_staff_roster(REPO_ROOT / "config" / "staff.example.yaml")
     assert roster[0].hourly_wage == Decimal("25.00")
     assert load_owner_names(REPO_ROOT / "config" / "staff.example.yaml") == ("Pat Owner",)
+
+
+def test_load_developer_email(tmp_path: Path) -> None:
+    from invoice_tracking.settings import ConfigError, load_developer_email
+
+    path = tmp_path / "notes.yaml"
+    assert load_developer_email(path) is None  # no file: not set
+    path.write_text('developer_email: ""\n')
+    assert load_developer_email(path) is None  # blank: not set
+    path.write_text('developer_email: " Dev@Example.test "\n')
+    assert load_developer_email(path, "manager@example.test") == "dev@example.test"
+    path.write_text('developer_email: "dev@example.test, other@example.test"\n')
+    with pytest.raises(ConfigError, match="one email address"):
+        load_developer_email(path)
+    path.write_text('developer_email: "Manager@example.test"\n')
+    with pytest.raises(ConfigError, match="business account"):
+        load_developer_email(path, "manager@example.test")
+
+
+def test_the_notes_example_leaves_notes_off() -> None:
+    """It's copied into a new home as notes.yaml: no fictional address may be "set"."""
+    from invoice_tracking.settings import load_developer_email
+
+    assert load_developer_email(REPO_ROOT / "config" / "notes.example.yaml") is None
+
+
+def test_cash_families_with_notes_keep_the_first_of_a_repeat(tmp_path: Path) -> None:
+    from invoice_tracking.settings import load_cash_families_with_notes
+
+    path = tmp_path / "payment_method.yaml"
+    path.write_text(
+        "cash_or_cheque:\n"
+        '  - family_id: " fml_A "\n    note: " Kamani "\n'
+        '  - family_id: "fml_B"\n'
+        '  - family_id: "fml_A"\n    note: "again"\n'
+    )
+    assert load_cash_families_with_notes(path) == (("fml_A", "Kamani"), ("fml_B", ""))

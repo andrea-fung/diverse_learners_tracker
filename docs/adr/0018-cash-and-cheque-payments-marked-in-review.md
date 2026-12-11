@@ -25,7 +25,7 @@
    (household, ADR 0015) and invoice month that is sent and not yet paid, from
    `dashboard.first_month`. One item covers all siblings. Its review ID is
    `manual_review:cash_payment:<household>:<YYYY-MM>`. Items no longer needed (marked
-   paid, paid by e-transfer, family taken off the list) are closed as superseded.
+   paid, paid by e-transfer) are closed as superseded.
 3. **The card asks one thing: Paid.** No date received, method or amount is asked
    (decided 10 Dec 2026). Clicking it marks the month paid in full. The mark is stored
    in `cash_payments` (schema v18: household, billing month, the day it was marked),
@@ -33,10 +33,21 @@
 4. **Not paid yet:** the card stays in the queue until it's marked.
 5. **A marked month is PAID on the Invoices matrix**, like a month paid by e-transfer.
    The family's students show "(cash/cheque)" after their name.
-6. **Undo:** a "Paid by hand" list at the bottom of the Review queue. Undo deletes the
-   mark; the next reconcile (run straight after) reopens the card.
+6. **Undo:** not in the dashboard (the "Paid by hand" list was removed on 11 Dec 2026).
+   The developer can call `undo_cash_paid`, which deletes the
+   mark and puts the card back in the queue (pending) at once. The reconcile run
+   straight after closes it if the month was paid by e-transfer meanwhile.
 7. **An e-transfer from a listed family still counts** as usual: a family can pay both
    ways.
+8. **A family taken off the list keeps its unanswered cards** (decided 11 Dec 2026).
+   Those months were sent while it paid by cash or cheque. Closing the cards would
+   leave a month paid in cash showing unpaid, with no way to mark it. The cards stay,
+   labelled **Former cash/cheque family**, with two answers: **Paid**, or **Not paid
+   by cash/cheque** (closed for good, as rejected; the month shows paid once an
+   e-transfer pays it). They also close by themselves if an e-transfer pays the month.
+   The family's later months get no card. Not kept: a card whose household ID is no
+   longer a household's own (merged into another household, ADR 0015); that
+   household's own cards replace it.
 
 ## Consequences
 

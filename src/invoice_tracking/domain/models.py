@@ -115,6 +115,10 @@ class Staff(DomainModel):
     #: Other names the bank's confirmation may use for them (e.g. a legal name); their
     #: ``name`` always counts (docs/PAYMENTS.md section 5.1). Config only.
     payee_names: tuple[str, ...] = ()
+    #: No longer works here (docs/OPERATIONS_TAB.md section 3.3). Kept in the roster so
+    #: their past lessons and payments still match them; the Operations tab only hides
+    #: them under "Show former staff". Config only.
+    has_left: bool = False
 
 
 class Invoice(DomainModel):
@@ -458,6 +462,17 @@ class InvoiceEmailCheck(DomainModel):
     @property
     def shortfall(self) -> int:
         return max(self.expected - self.found, len(self.missing), 0)
+
+
+class UnsentNote(DomainModel):
+    """A note from the Operations tab's notepad not sent to the developer yet
+    (docs/OPERATIONS_TAB.md section 5.4). Kept only until Gmail accepts it."""
+
+    note_id: str = Field(min_length=1)
+    written_at: datetime
+    text: str = Field(min_length=1)
+    #: Why the last attempt failed, in plain words; None before the first attempt ends.
+    last_error: str | None = None
 
 
 class CashPayment(DomainModel):

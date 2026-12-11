@@ -22,14 +22,16 @@ DEFAULT_CONFIG = [
     "invoice_schedules.example.yaml",
     "staff.example.yaml",
     "payment_method.example.yaml",
+    "notes.example.yaml",
 ]
-#: Parts of the package the window never uses: the CLI, and Gmail and Calendar (run from
-#: the CLI). Left out of the app and its analysis.
+#: Parts of the package the window never uses: the CLI, and Gmail reading and reminders
+#: and Calendar (run from the CLI). Left out of the app and its analysis. The notepad's
+#: sender (gmail_notes_sender) and oauth stay: the Operations tab sends notes from the
+#: window, through google-auth (docs/OPERATIONS_TAB.md section 5).
 SKIPPED_MODULES = (
     "invoice_tracking.cli",
     "invoice_tracking.connectors.email.gmail_reader",
     "invoice_tracking.connectors.email.gmail_sender",
-    "invoice_tracking.connectors.email.oauth",
     "invoice_tracking.connectors.calendar",
 )
 

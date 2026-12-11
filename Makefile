@@ -90,7 +90,7 @@ update: ## On the real tracker's Mac: pull, reinstall, rebuild and install the a
 	scripts/update_tracker.sh
 
 # ---------------------------------------------------------------- scheduling (macOS launchd)
-install-schedule: ## Install the LaunchAgent that runs `run` every 5 days
+install-schedule: ## Install the LaunchAgent that runs `run` every day
 	@mkdir -p "$(HOME)/Library/LaunchAgents" "$(LOGS_DIR)"
 	sed -e 's#{{CLI}}#$(abspath $(CLI))#g' -e 's#{{REPO}}#$(REPO)#g' \
 		-e 's#{{LOGS}}#$(LOGS_DIR)#g' $(PLIST_SRC) > $(PLIST_DST)

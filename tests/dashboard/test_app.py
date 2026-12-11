@@ -22,17 +22,18 @@ def test_dashboard_renders_placeholder(monkeypatch: pytest.MonkeyPatch, settings
     assert not at.exception
     titles = [m.value for m in at.markdown if 'class="it-title"' in m.value]
     assert titles
-    assert "Invoice &amp; staff payment tracker" in titles[0]  # the gradient title
-    assert [m.label for m in at.metric] == [
-        "Invoices overdue",
-        "Staff pay owed",
-        "Awaiting review",
-    ]
-    assert at.metric[1].value == "$30.00"
+    assert "Diverse Learners Tracker" in titles[0]  # the gradient title
+    assert [m.label for m in at.metric] == ["Invoices to send", "Awaiting review"]
+    assert at.metric[0].value == str(dashboard_app._load().invoice_matrix.todo)
+    assert not any("Last sync" in m.value or "Never synced" in m.value for m in at.markdown)
+    assert 'class="it-banner"' in titles[0]
+    assert [t.label for t in at.tabs] == ["Review queue", "Invoices", "Staff pay", "Operations"]
     staff = " ".join(m.value for m in at.markdown if "it-matrix" in m.value and "Staff" in m.value)
     assert "Morgan Teacher" in staff
     assert "rgba(52, 199, 123" in staff  # paid weeks are green
     assert "$30.00 still unpaid" in staff  # the hover text of a partly paid week
+    assert "Blank: no lessons" not in staff  # the legend keeps Paid and Uncoloured only
+    assert "Uncoloured: not (fully) paid yet" in staff
     assert "placeholder" in at.info[0].value
 
 

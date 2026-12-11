@@ -1,0 +1,14 @@
+# Where notes from the dashboard's Operations tab go.
+# Copied to config/notes.yaml (gitignored) on first run: put the developer's address there.
+# Edited by hand only: the dashboard never shows or changes it.
+#
+# developer_email  the developer's own Gmail address (not the business Gmail). The
+#                  notepad signs in to this account (`invoice-tracking auth gmail-notes`,
+#                  run once by the developer) and emails each note to it, from it:
+#                  Gmail's "send to yourself" permission, so it can't email anyone
+#                  else (docs/OPERATIONS_TAB.md section 5).
+#
+# Changing the address means signing in again. Blank (as here) means notes are off.
+# Example: developer_email: "developer@example.com"
+
+developer_email: ""

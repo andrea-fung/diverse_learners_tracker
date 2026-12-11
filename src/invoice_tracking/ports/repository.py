@@ -41,6 +41,7 @@ from invoice_tracking.domain.models import (
     StaffPayment,
     Student,
     StudentInvoiceSent,
+    UnsentNote,
 )
 
 # --------------------------------------------------------------------------- evidence keys
@@ -395,6 +396,12 @@ class Repository(Protocol):
         ...
 
     def set_payments_synced_at(self, when: datetime) -> None: ...
+    def get_reminder_check_on(self, *, dry_run: bool) -> date | None:
+        """The day ``run`` last checked for reminders (the monthly check), kept apart
+        for dry and live runs, so turning on live emails isn't held up by a dry run."""
+        ...
+
+    def set_reminder_check_on(self, when: date, *, dry_run: bool) -> None: ...
 
 
 @runtime_checkable
@@ -430,8 +437,8 @@ class ReviewDecisions(Protocol):
         ...
 
     def unmark_cash_payment(self, household_id: str, billing_month: date) -> None:
-        """Undo a mark made by mistake. Its "Cash/cheque payment" item is closed as
-        SUPERSEDED, so the next reconcile reopens it if the month is still unpaid."""
+        """Undo a mark made by mistake. Its "Cash/cheque payment" item is pending again
+        (reconcile closes it if the month has been paid by e-transfer meanwhile)."""
         ...
 
     def set_parent_name(self, household_id: str, name: str) -> None:
@@ -452,4 +459,26 @@ class ReviewDecisions(Protocol):
         ``list_invoice_sent_events`` returns them as the email's ``billing_months``, and
         reconcile spreads the invoices over them (rule 3b). Raises ``ValueError`` for no
         months or a date that isn't the first of a month."""
+        ...
+
+
+@runtime_checkable
+class NoteStore(Protocol):
+    """Notes from the Operations tab's notepad waiting to be sent to the developer
+    (docs/OPERATIONS_TAB.md section 5.4). ``SqliteRepository`` implements it."""
+
+    def add_unsent_note(self, note: UnsentNote) -> None:
+        """Keep a note before it's sent (replaces one with the same ID)."""
+        ...
+
+    def note_failed(self, note_id: str, error: str) -> None:
+        """Record why sending the note failed (plain words, never the note's text)."""
+        ...
+
+    def delete_unsent_note(self, note_id: str) -> None:
+        """The note was sent: forget it. Unknown IDs are ignored."""
+        ...
+
+    def list_unsent_notes(self) -> Sequence[UnsentNote]:
+        """Notes not sent yet, oldest first."""
         ...

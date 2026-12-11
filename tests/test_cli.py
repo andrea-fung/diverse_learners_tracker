@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -22,6 +22,7 @@ from invoice_tracking.services.reminders import RefusingSender, ReminderDispatch
 from invoice_tracking.services.sync import SyncService
 from invoice_tracking.settings import Settings, load_config
 from invoice_tracking.storage.db import SCHEMA_VERSION, current_schema_version, make_engine
+from invoice_tracking.storage.sqlite_repository import SqliteRepository
 from tests.fakes import FakeClock, FakeEmailReader, FakeTutorBirdSource, InMemoryRepository
 
 runner = CliRunner()
@@ -226,11 +227,36 @@ def test_run_goes_on_to_remind_after_sync_and_reconcile(
     repo = InMemoryRepository()
     monkeypatch.setattr(cli, "_build_sync_service", lambda: _fake_service(settings, repo=repo))
     monkeypatch.setattr(cli, "_build_reconcile_service", lambda: _fake_reconcile(settings, repo))
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 8))  # the reminder day
     result = runner.invoke(app, ["run"])
     output = _plain(result.output)
     assert "Sync OK." in output
     assert "Reconcile OK." in output
     assert "remind: nothing to check yet" in output  # remind reached (empty real DB)
+    # It couldn't check, so it isn't recorded: the next run tries again.
+    reminders_db = SqliteRepository(make_engine(cli_env))
+    assert reminders_db.get_reminder_check_on(dry_run=True) is None
+
+
+def test_run_checks_reminders_only_once_a_month(
+    cli_env: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = InMemoryRepository()
+    monkeypatch.setattr(cli, "_build_sync_service", lambda: _fake_service(settings, repo=repo))
+    monkeypatch.setattr(cli, "_build_reconcile_service", lambda: _fake_reconcile(settings, repo))
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 7))
+    output = _plain(runner.invoke(app, ["run"]).output)
+    assert "Reconcile OK." in output
+    assert "remind: skipped" in output
+    assert "next check 08 Dec 2026" in output
+    assert "nothing to check yet" not in output
+
+    # Already checked this month (dry run): the 9th skips too, until 8 Jan.
+    SqliteRepository(make_engine(cli_env)).set_reminder_check_on(date(2026, 12, 8), dry_run=True)
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 9))
+    output = _plain(runner.invoke(app, ["run"]).output)
+    assert "next check 08 Jan 2027" in output
+    assert "nothing to check yet" not in output
 
 
 # ---- reconcile
@@ -332,3 +358,96 @@ def test_dry_runs_never_use_up_a_reminder(remind_repo: InMemoryRepository) -> No
     runner.invoke(app, ["remind"])
     result = runner.invoke(app, ["remind"])
     assert "already sent before    0" in _plain(result.output)
+
+
+def _notes_env(cli_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """notes.yaml naming the developer; the notes token in tmp_path."""
+    from invoice_tracking.settings import get_settings
+
+    config = Path(get_settings().config_dir)
+    (config / "notes.yaml").write_text('developer_email: "dev@example.test"\n')
+    token = tmp_path / "gmail_notes_token.json"
+    monkeypatch.setenv("INVOICE_TRACKING_GMAIL_NOTES_TOKEN", str(token))
+    get_settings.cache_clear()
+    return token
+
+
+class _NotesCredentials:
+    def __init__(self, email: str) -> None:
+        import base64
+        import json
+
+        claims = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode()
+        self.id_token = f"e30.{claims.rstrip('=')}.sig"
+
+
+def _fake_authorize(email: str):  # type: ignore[no-untyped-def]
+    def authorize(*, client_secrets_path: Path, token_path: Path, scopes: object) -> object:
+        token_path.write_text('{"token": "x", "refresh_token": "y"}')
+        return _NotesCredentials(email)
+
+    return authorize
+
+
+def test_auth_gmail_notes_saves_the_developers_sign_in(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from invoice_tracking.connectors.email.oauth import token_account
+
+    token = _notes_env(cli_env, monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "invoice_tracking.connectors.email.oauth.authorize", _fake_authorize("Dev@Example.test")
+    )
+    result = runner.invoke(app, ["auth", "gmail-notes"])
+    assert result.exit_code == 0, result.output
+    assert token_account(token) == "dev@example.test"
+    check = runner.invoke(app, ["config-check"])
+    assert "Notes for the developer: set up" in _plain(check.output)
+
+
+def test_auth_gmail_notes_stops_for_another_account(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = _notes_env(cli_env, monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "invoice_tracking.connectors.email.oauth.authorize",
+        _fake_authorize("manager@example.test"),
+    )
+    result = runner.invoke(app, ["auth", "gmail-notes"])
+    assert result.exit_code == 2
+    assert "not dev@example.test" in _plain(result.output)
+    assert not token.exists()  # never keep a sign-in for the wrong account
+
+
+def test_auth_gmail_notes_needs_the_address_first(cli_env: Path) -> None:
+    result = runner.invoke(app, ["auth", "gmail-notes"])
+    assert result.exit_code == 2
+    assert "set developer_email" in _plain(result.output)
+
+
+def test_config_check_warns_when_notes_are_not_set_up(cli_env: Path) -> None:
+    result = runner.invoke(app, ["config-check"])
+    assert result.exit_code == 0, result.output
+    assert "notes for the developer can't be sent" in _plain(result.output)
+
+
+def test_test_notes_sends_one_note(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from invoice_tracking.connectors.email.oauth import save_token_account
+
+    token = _notes_env(cli_env, monkeypatch, tmp_path)
+    token.write_text('{"token": "x"}')
+    save_token_account(token, "dev@example.test")
+    sent: list[str] = []
+
+    def fake_send(self: object, subject: str, body: str) -> str:
+        sent.append(subject)
+        return "id"
+
+    monkeypatch.setattr(
+        "invoice_tracking.connectors.email.gmail_notes_sender.GmailNotesSender.send", fake_send
+    )
+    result = runner.invoke(app, ["auth", "test-notes"])
+    assert result.exit_code == 0, result.output
+    assert sent == ["[DL Tracker note] Test note"]

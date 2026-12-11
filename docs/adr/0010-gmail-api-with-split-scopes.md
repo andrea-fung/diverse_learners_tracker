@@ -41,6 +41,8 @@ project's Data access page, and is verified by `invoice-tracking auth test-email
   email families or anyone else.
 - If Google ever removes `gmail.send.self`, fall back to a separate `gmail.send` token
   (the original design) rather than adding `gmail.send` to this one.
+- The Operations tab's notepad has its own, second token, to the developer's account,
+  also `gmail.send.self` only (ADR 0020, 11 Dec 2026). This token is unchanged.
 - Needs a Google Cloud project. An unverified app for personal use is fine at this scale.
   Refresh tokens of apps in "testing" status expire after 7 days, so publish the app or
   re-authorise.

@@ -198,8 +198,16 @@ family, its students, the invoice month and when the invoice was first sent.
 - **Not paid yet:** leave the card. It stays until it's marked.
 - **Paid by e-transfer instead:** the card closes by itself once the e-transfer pays
   that month.
-- **Marked by mistake:** **Undo** it in the "Paid by hand" list below the cards. The
-  month goes back to yellow and the card returns.
+- **Marked by mistake:** there is no Undo in the dashboard. Tell the developer (a
+  note from the Operations tab); they can put the month back to unpaid.
+- **Family taken off the list** (back to e-transfer): its unanswered cards stay, now
+  titled **Former cash/cheque family** (added 11 Dec 2026). Those months were sent
+  while the family paid by cash or cheque.
+  - **Paid:** they paid that month in cash or by cheque. As above.
+  - **Not paid by cash/cheque:** they'll pay it another way. The card closes for good;
+    the month turns green once their e-transfer arrives.
+  - An e-transfer paying that month closes the card by itself.
+  - Their later months get no card.
 
 ## 12. Months taken from the email
 
@@ -236,6 +244,4 @@ shows both addresses, each with its family.
 flowchart TD
     B["INCOMPLETE EMAILS (list)"] --> Q{"Resolved?"}
     Q -- "Resolved" --> OK["Hidden for good (even when reconcile runs again)"]
-    P["PAID BY HAND (list)"] --> U{"Undo?"}
-    U -- "Undo" --> BACK["Mark deleted: the month is unpaid, its card returns"]
 ```

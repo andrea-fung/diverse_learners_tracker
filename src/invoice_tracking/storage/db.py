@@ -18,7 +18,7 @@ from typing import Any, cast
 
 from sqlalchemy import Engine, create_engine, event, text
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 def _v2_review_issue_keys(raw: sqlite3.Connection) -> None:
@@ -123,6 +123,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     16: _v16_staff_weeks,
     17: lambda raw: None,  # v16 -> v17: cash_payments is created by schema.sql
     18: _v18_cash_marks,
+    19: lambda raw: None,  # v18 -> v19: unsent_notes is created by schema.sql
 }
 
 #: Run after the migrations, so they can rely on columns a migration added.
